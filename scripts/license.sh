@@ -2,9 +2,12 @@
 set -euo pipefail
 
 ensure_go_licenses() {
+	# Match the analyzer's standard-library root to the selected Go toolchain.
+	export GOROOT
+	GOROOT="$(go env GOROOT)"
 	if ! command -v go-licenses >/dev/null 2>&1; then
 		echo "Installing go-licenses..."
-		go install github.com/google/go-licenses@latest
+		go install github.com/google/go-licenses/v2@v2.0.1
 	fi
 }
 

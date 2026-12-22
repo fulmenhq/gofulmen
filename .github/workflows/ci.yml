@@ -11,9 +11,10 @@ jobs:
     name: Test (container)
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.8@sha256:a64b0319f4aad1069f2edd587f9d4d7bf2c52318c3c3e0c9d88650c5983c9c77
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20@sha256:aec9a443b7d32880a437523e447e3d65efa18d23d8479889cecae73288901ef2
       options: --user 1001
     env:
+      GOTOOLCHAIN: local
       GOCACHE: ${{ github.workspace }}/.cache/go-build
       GOMODCACHE: ${{ github.workspace }}/.cache/go-mod
       GOPATH: ${{ github.workspace }}/.cache/go
@@ -27,7 +28,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Verify Go version
-        run: go version
+        run: |
+          go version
+          test "$(go env GOVERSION)" = "go1.26.12"
       - name: Download dependencies
         run: go mod download
       - name: Verify dependencies
@@ -60,15 +63,18 @@ jobs:
   install-test:
     name: External Installation Test
     runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
     # Exercise external install on PR heads and again after changes land on main.
     if: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     steps:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff  # v5.6.0
         with:
-          go-version: "1.26.9"
+          go-version: "1.26.12"
       - name: Resolve install ref
         run: |
+          test "$(go env GOVERSION)" = "go1.26.12"
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
             echo "GOFULMEN_REF=${{ github.event.pull_request.head.sha }}" >> "$GITHUB_ENV"
           else

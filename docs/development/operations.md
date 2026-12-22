@@ -268,7 +268,7 @@ go list -json -m all | nancy sleuth
 - **GitHub Actions**: Automated testing on push and PR
 - **Quality Gates**: All checks must pass before merge
 - **Multi-Platform**: Test on Linux, macOS, Windows
-- **Go Versions**: Test on Go 1.21, 1.22, 1.23
+- **Go Versions**: Test on Go 1.26.12 or later; CI exercises the minimum version.
 
 ### CI Commands
 
