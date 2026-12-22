@@ -61,6 +61,14 @@ type LogError struct {
 // Auto-generates correlation ID using foundry.GenerateCorrelationID() if not present
 // in fields.
 func NewLogEvent(entry zapcore.Entry, fields []zapcore.Field, config *LoggerConfig) *LogEvent {
+	encoder := zapcore.NewMapObjectEncoder()
+	for i := range fields {
+		fields[i].AddTo(encoder)
+	}
+	return newLogEventFromValues(entry, encoder.Fields, config)
+}
+
+func newLogEventFromValues(entry zapcore.Entry, values map[string]any, config *LoggerConfig) *LogEvent {
 	severity := FromZapLevel(entry.Level)
 
 	event := &LogEvent{
@@ -75,7 +83,7 @@ func NewLogEvent(entry zapcore.Entry, fields []zapcore.Field, config *LoggerConf
 		Context:       make(map[string]any),
 	}
 
-	extractFieldsToEvent(event, fields)
+	extractValuesToEvent(event, values)
 
 	if event.CorrelationID == "" {
 		event.CorrelationID = foundry.GenerateCorrelationID()
@@ -92,59 +100,35 @@ func (e *LogEvent) ToJSON() ([]byte, error) {
 	return json.Marshal(e)
 }
 
-// extractFieldsToEvent extracts zap.Field array into LogEvent fields.
-//
-// Handles all standard zap field types and maps them to appropriate
-// LogEvent envelope fields (traceId, spanId, correlationId, etc.).
-func extractFieldsToEvent(event *LogEvent, fields []zapcore.Field) {
-	encoder := zapcore.NewMapObjectEncoder()
-
-	for i := range fields {
-		fields[i].AddTo(encoder)
-	}
-
-	for key, value := range encoder.Fields {
+// extractValuesToEvent maps captured values to the event envelope and context.
+func extractValuesToEvent(event *LogEvent, values map[string]any) {
+	for _, key := range sortedFieldKeys(values) {
+		value := values[key]
+		var stringField *string
 		switch key {
 		case "traceId", "trace_id":
-			if s, ok := value.(string); ok {
-				event.TraceID = s
-			}
+			stringField = &event.TraceID
 		case "spanId", "span_id":
-			if s, ok := value.(string); ok {
-				event.SpanID = s
-			}
+			stringField = &event.SpanID
 		case "parentSpanId", "parent_span_id":
-			if s, ok := value.(string); ok {
-				event.ParentSpanID = s
-			}
+			stringField = &event.ParentSpanID
 		case "correlationId", "correlation_id":
-			if s, ok := value.(string); ok {
-				event.CorrelationID = s
-			}
+			stringField = &event.CorrelationID
 		case "requestId", "request_id":
-			if s, ok := value.(string); ok {
-				event.RequestID = s
-			}
+			stringField = &event.RequestID
 		case "contextId", "context_id":
-			if s, ok := value.(string); ok {
-				event.ContextID = s
-			}
+			stringField = &event.ContextID
 		case "userId", "user_id":
-			if s, ok := value.(string); ok {
-				event.UserID = s
-			}
+			stringField = &event.UserID
 		case "operation":
-			if s, ok := value.(string); ok {
-				event.Operation = s
-			}
+			stringField = &event.Operation
 		case "durationMs", "duration_ms":
 			if f, ok := value.(float64); ok {
 				event.DurationMs = &f
+				continue
 			}
 		case "eventId", "event_id":
-			if s, ok := value.(string); ok {
-				event.EventID = s
-			}
+			stringField = &event.EventID
 		case "tags":
 			switch v := value.(type) {
 			case []interface{}:
@@ -155,16 +139,28 @@ func extractFieldsToEvent(event *LogEvent, fields []zapcore.Field) {
 					}
 				}
 				event.Tags = tags
+				continue
 			case []string:
 				event.Tags = v
+				continue
 			}
 		case "error":
 			if m, ok := value.(map[string]interface{}); ok {
 				event.Error = extractLogError(m)
+				if event.Error != nil {
+					continue
+				}
 			}
-		default:
-			event.Context[key] = value
 		}
+		if stringField != nil {
+			if s, ok := value.(string); ok {
+				*stringField = s
+				continue
+			}
+		}
+		// Malformed envelope fields remain ordinary context, rather than being
+		// silently discarded (or bypassing redaction via their original field).
+		event.Context[key] = value
 	}
 }
 
