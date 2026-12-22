@@ -1,100 +1,97 @@
+// Package signals provides standardized signal catalog lookups backed by
+// github.com/3leaps/sysprims/catalog (compiled-in static tables generated from
+// the pinned process-catalog contract). No runtime YAML parsing is performed.
 package signals
 
 import (
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 
-	"github.com/fulmenhq/gofulmen/crucible"
-	"gopkg.in/yaml.v3"
+	sysprimscat "github.com/3leaps/sysprims/catalog"
 )
 
-// Catalog provides immutable access to the signal handling configuration.
-//
-// The catalog loads signal definitions, behaviors, and fallback metadata from
-// Crucible's embedded configuration using lazy loading for performance.
-// All data is cached after first access and works offline in compiled binaries.
-//
-// Example:
-//
-//	catalog := GetDefaultCatalog()
-//	signal, _ := catalog.GetSignal("term")
-//	fmt.Printf("%s: %s\n", signal.Name, signal.Description)
-type Catalog struct {
-	// Lazy-loaded data with mutex protection
-	config     *SignalCatalog
-	configOnce sync.Once
-	configErr  error
+// MaxSignalGlobPattern is the maximum accepted byte length for glob patterns
+// passed to MatchSignalNames. Patterns longer than this cap return an empty
+// slice to bound CPU work on untrusted inputs.
+const MaxSignalGlobPattern = 64
+
+// Re-exported sysprims/catalog signal types.
+type (
+	Signal              = sysprimscat.Signal
+	Platform            = sysprimscat.Platform
+	UnixTriple          = sysprimscat.UnixTriple
+	UnixSupport         = sysprimscat.UnixSupport
+	WindowsSupport      = sysprimscat.WindowsSupport
+	PlatformSupport     = sysprimscat.PlatformSupport
+	SignalCapabilities  = sysprimscat.SignalCapabilities
+	WindowsMappingKind  = sysprimscat.WindowsMappingKind
+	WindowsMapping      = sysprimscat.WindowsMapping
+	DoubleTapDefaults   = sysprimscat.DoubleTapDefaults
+	WindowsConsoleEvent = sysprimscat.WindowsConsoleEvent
+	CatalogSource       = sysprimscat.CatalogSource
+)
+
+// Re-exported sysprims/catalog platform and support constants.
+const (
+	Linux   = sysprimscat.Linux
+	Darwin  = sysprimscat.Darwin
+	FreeBSD = sysprimscat.FreeBSD
+	Windows = sysprimscat.Windows
+
+	UnixNative      = sysprimscat.UnixNative
+	UnixUnsupported = sysprimscat.UnixUnsupported
+
+	WindowsMapped      = sysprimscat.WindowsMapped
+	WindowsUnsupported = sysprimscat.WindowsUnsupported
+
+	WindowsMappingConsoleEvent     = sysprimscat.WindowsMappingConsoleEvent
+	WindowsMappingTerminateProcess = sysprimscat.WindowsMappingTerminateProcess
+
+	SignalsCatalogVersion = sysprimscat.SignalsCatalogVersion
+)
+
+// Re-exported sysprims/catalog errors and source metadata.
+var (
+	Source                          = sysprimscat.Source
+	ErrUnknownSignal                = sysprimscat.ErrUnknownSignal
+	ErrUnknownSignalNumber          = sysprimscat.ErrUnknownSignalNumber
+	ErrUnknownPlatform              = sysprimscat.ErrUnknownPlatform
+	ErrUnsupportedPlatformNumbering = sysprimscat.ErrUnsupportedPlatformNumbering
+)
+
+// Re-exported sysprims/catalog package-level lookup helpers.
+var (
+	ParsePlatform        = sysprimscat.ParsePlatform
+	SignalByID           = sysprimscat.SignalByID
+	SignalByName         = sysprimscat.SignalByName
+	ResolveSignalName    = sysprimscat.ResolveSignalName
+	ResolveSignalNumber  = sysprimscat.ResolveSignalNumber
+	WindowsConsoleEvents = sysprimscat.WindowsConsoleEvents
+)
+
+// CurrentPlatform returns the sysprims catalog Platform matching runtime.GOOS,
+// or ("", false) when runtime.GOOS is not one of the cataloged platforms.
+func CurrentPlatform() (Platform, bool) {
+	p, err := sysprimscat.ParsePlatform(runtime.GOOS)
+	if err != nil {
+		return "", false
+	}
+	return p, true
 }
 
-// SignalCatalog represents the top-level signal catalog structure.
-type SignalCatalog struct {
-	Schema      string              `yaml:"$schema"`
-	Description string              `yaml:"description"`
-	Version     string              `yaml:"version"`
-	Signals     []*SignalDefinition `yaml:"signals"`
+// Catalog provides immutable access to the process signal catalog backed by
+// sysprims/catalog static tables.
+type Catalog struct{}
 
-	// Internal indexes for fast lookups
-	signalsByID     map[string]*SignalDefinition
-	signalsByName   map[string]*SignalDefinition
-	signalsByNumber map[int]*SignalDefinition
-}
-
-// SignalDefinition represents a single signal with its behavior and metadata.
-type SignalDefinition struct {
-	ID                     string           `yaml:"id"`
-	Name                   string           `yaml:"name"`
-	UnixNumber             int              `yaml:"unix_number"`
-	PlatformOverrides      map[string]int   `yaml:"platform_overrides,omitempty"`
-	WindowsEvent           *string          `yaml:"windows_event"`
-	Description            string           `yaml:"description"`
-	DefaultBehavior        string           `yaml:"default_behavior"`
-	ExitCode               int              `yaml:"exit_code"`
-	TimeoutSeconds         int              `yaml:"timeout_seconds"`
-	DoubleTapWindowSeconds *int             `yaml:"double_tap_window_seconds,omitempty"`
-	DoubleTapMessage       string           `yaml:"double_tap_message,omitempty"`
-	DoubleTapBehavior      string           `yaml:"double_tap_behavior,omitempty"`
-	DoubleTapExitCode      *int             `yaml:"double_tap_exit_code,omitempty"`
-	ReloadStrategy         string           `yaml:"reload_strategy,omitempty"`
-	ValidationRequired     *bool            `yaml:"validation_required,omitempty"`
-	CleanupActions         []string         `yaml:"cleanup_actions,omitempty"`
-	UsageNotes             string           `yaml:"usage_notes,omitempty"`
-	WindowsFallback        *WindowsFallback `yaml:"windows_fallback,omitempty"`
-}
-
-// WindowsFallback describes fallback behavior when a signal is unavailable on Windows.
-type WindowsFallback struct {
-	FallbackBehavior string            `yaml:"fallback_behavior"`
-	LogLevel         string            `yaml:"log_level"`
-	LogMessage       string            `yaml:"log_message"`
-	LogTemplate      string            `yaml:"log_template"`
-	OperationHint    string            `yaml:"operation_hint"`
-	TelemetryEvent   string            `yaml:"telemetry_event"`
-	TelemetryTags    map[string]string `yaml:"telemetry_tags"`
-}
-
-// NewCatalog creates a new Catalog instance.
-//
-// The catalog uses lazy loading - data is only loaded when first accessed.
-// Configuration is loaded from Crucible's embedded signals.yaml.
-//
-// Example:
-//
-//	catalog := NewCatalog()
+// NewCatalog creates a new Catalog facade backed by sysprims/catalog.
 func NewCatalog() *Catalog {
 	return &Catalog{}
 }
 
-// GetDefaultCatalog returns a singleton catalog.
-//
-// This is a convenience function for applications that don't need custom
-// catalog instances.
-//
-// Example:
-//
-//	catalog := GetDefaultCatalog()
-//	version := catalog.Version()
+// GetDefaultCatalog returns a singleton Catalog instance.
 func GetDefaultCatalog() *Catalog {
 	defaultCatalogOnce.Do(func() {
 		defaultCatalog = NewCatalog()
@@ -107,295 +104,93 @@ var (
 	defaultCatalogOnce sync.Once
 )
 
-// load ensures the catalog is loaded from Crucible.
-func (c *Catalog) load() error {
-	c.configOnce.Do(func() {
-		// Load from Crucible's embedded config
-		data, err := crucible.ConfigRegistry.Library().Foundry().Signals()
-		if err != nil {
-			c.configErr = fmt.Errorf("failed to load signals catalog: %w", err)
-			return
-		}
-
-		// Parse YAML
-		var catalog SignalCatalog
-		if err := yaml.Unmarshal(data, &catalog); err != nil {
-			c.configErr = fmt.Errorf("failed to parse signals catalog: %w", err)
-			return
-		}
-
-		// Build indexes for fast lookup
-		catalog.signalsByID = make(map[string]*SignalDefinition, len(catalog.Signals))
-		catalog.signalsByName = make(map[string]*SignalDefinition, len(catalog.Signals))
-		catalog.signalsByNumber = make(map[int]*SignalDefinition, len(catalog.Signals))
-		for _, signal := range catalog.Signals {
-			catalog.signalsByID[signal.ID] = signal
-			catalog.signalsByName[signal.Name] = signal
-			catalog.signalsByNumber[signal.UnixNumber] = signal
-		}
-
-		c.config = &catalog
-	})
-
-	return c.configErr
-}
-
-// Version returns the catalog version string.
-//
-// Example:
-//
-//	version := catalog.Version() // "v1.0.0"
+// Version returns the sysprims signals catalog version string.
 func (c *Catalog) Version() (string, error) {
-	if err := c.load(); err != nil {
-		return "", err
-	}
-	return c.config.Version, nil
+	return sysprimscat.SignalsCatalogVersion, nil
 }
 
-// GetSignal retrieves a signal definition by ID (e.g., "term", "int", "hup").
-//
-// Returns an error if the signal ID is not found in the catalog.
-//
-// Example:
-//
-//	signal, err := catalog.GetSignal("term")
-//	if err != nil {
-//	    log.Fatal(err)
-//	}
-//	fmt.Printf("Exit code: %d\n", signal.ExitCode)
-func (c *Catalog) GetSignal(id string) (*SignalDefinition, error) {
-	if err := c.load(); err != nil {
-		return nil, err
-	}
-
-	signal, exists := c.config.signalsByID[id]
-	if !exists {
+// GetSignal retrieves a signal definition by exact ID (e.g., "term", "int", "hup").
+func (c *Catalog) GetSignal(id string) (*Signal, error) {
+	sig, ok := sysprimscat.SignalByID(id)
+	if !ok {
 		return nil, fmt.Errorf("signal not found: %s", id)
 	}
-
-	return signal, nil
+	return sig, nil
 }
 
-// GetSignalByName retrieves a signal definition by name (e.g., "SIGTERM", "SIGINT").
-//
-// Returns an error if the signal name is not found in the catalog.
-//
-// Example:
-//
-//	signal, err := catalog.GetSignalByName("SIGTERM")
-//	if err != nil {
-//	    log.Fatal(err)
-//	}
-func (c *Catalog) GetSignalByName(name string) (*SignalDefinition, error) {
-	if err := c.load(); err != nil {
-		return nil, err
-	}
-
-	signal, exists := c.config.signalsByName[name]
-	if !exists {
+// GetSignalByName retrieves a signal definition by exact canonical name (e.g., "SIGTERM").
+func (c *Catalog) GetSignalByName(name string) (*Signal, error) {
+	sig, ok := sysprimscat.SignalByName(name)
+	if !ok {
 		return nil, fmt.Errorf("signal not found: %s", name)
 	}
-
-	return signal, nil
+	return sig, nil
 }
 
-// ListSignals returns all signal definitions in the catalog.
-//
-// Example:
-//
-//	signals, err := catalog.ListSignals()
-//	for _, signal := range signals {
-//	    fmt.Printf("%s (%s): %s\n", signal.ID, signal.Name, signal.Description)
-//	}
-func (c *Catalog) ListSignals() ([]*SignalDefinition, error) {
-	if err := c.load(); err != nil {
-		return nil, err
+// ListSignals returns all signal definitions in contract order (sorted by ID ascending).
+func (c *Catalog) ListSignals() ([]*Signal, error) {
+	all := sysprimscat.Signals()
+	out := make([]*Signal, len(all))
+	for i := range all {
+		s := all[i]
+		out[i] = &s
 	}
-
-	// Return a copy to prevent modifications
-	signals := make([]*SignalDefinition, len(c.config.Signals))
-	copy(signals, c.config.Signals)
-	return signals, nil
+	return out, nil
 }
 
-// GetDescription returns the catalog description.
-func (c *Catalog) GetDescription() (string, error) {
-	if err := c.load(); err != nil {
-		return "", err
-	}
-	return c.config.Description, nil
-}
-
-// ResolveSignal resolves a signal from common name variants.
+// ResolveSignal resolves a user-supplied signal name or numeric string.
 //
-// This function provides ergonomic signal lookup for CLI applications,
-// accepting various input formats that users commonly provide.
+// Accepts canonical names ("SIGTERM"), aliases ("TERM"), IDs ("term"),
+// case-insensitively with leading/trailing whitespace trimmed, or a positive
+// native signal number on the current Unix platform (e.g., "15" -> SIGTERM).
 // Returns nil if the signal cannot be resolved.
-//
-// Resolution order (per Crucible Foundry interface standard):
-//  1. Trim leading/trailing whitespace
-//  2. Return nil if empty after trim
-//  3. Exact catalog name match (e.g., "SIGTERM")
-//  4. Numeric match by unix_number (e.g., "15" -> SIGTERM)
-//  5. Uppercase normalization with SIG prefix handling
-//  6. ID fallback (lowercase lookup)
-//  7. Return nil if not found
-//
-// Example:
-//
-//	signal := catalog.ResolveSignal("term")     // Returns SIGTERM
-//	signal = catalog.ResolveSignal("SIGTERM")  // Returns SIGTERM
-//	signal = catalog.ResolveSignal("15")       // Returns SIGTERM
-//	signal = catalog.ResolveSignal("  term  ") // Returns SIGTERM
-//	signal = catalog.ResolveSignal("SIGFOO")   // Returns nil
-func (c *Catalog) ResolveSignal(name string) *SignalDefinition {
-	if err := c.load(); err != nil {
+func (c *Catalog) ResolveSignal(name string) *Signal {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
 		return nil
 	}
-
-	// Step 1: Trim whitespace
-	name = strings.TrimSpace(name)
-
-	// Step 2: Return nil if empty
-	if name == "" {
+	if num, err := strconv.Atoi(trimmed); err == nil && num > 0 {
+		if p, ok := CurrentPlatform(); ok && p != Windows {
+			if sig, err := sysprimscat.ResolveSignalNumber(p, num); err == nil {
+				return sig
+			}
+		}
 		return nil
 	}
-
-	// Step 3: Exact catalog name match
-	if signal, exists := c.config.signalsByName[name]; exists {
-		return signal
+	sig, err := sysprimscat.ResolveSignalName(trimmed)
+	if err != nil {
+		return nil
 	}
-
-	// Step 4: Numeric match (positive integers only)
-	if num, err := strconv.Atoi(name); err == nil && num > 0 {
-		if signal, exists := c.config.signalsByNumber[num]; exists {
-			return signal
-		}
-	}
-
-	// Step 5: Uppercase normalization
-	upper := strings.ToUpper(name)
-	if strings.HasPrefix(upper, "SIG") {
-		// Already has SIG prefix, try lookup
-		if signal, exists := c.config.signalsByName[upper]; exists {
-			return signal
-		}
-	} else {
-		// Prepend SIG and try lookup
-		if signal, exists := c.config.signalsByName["SIG"+upper]; exists {
-			return signal
-		}
-	}
-
-	// Step 6: ID fallback (lowercase)
-	lower := strings.ToLower(name)
-	if signal, exists := c.config.signalsByID[lower]; exists {
-		return signal
-	}
-
-	// Step 7: Not found
-	return nil
+	return sig
 }
 
-// ListSignalNames returns all signal names for CLI completion.
-//
-// The returned names are in catalog order and can be used for
-// shell completion, help text, or validation feedback.
-//
-// Example:
-//
-//	names, err := catalog.ListSignalNames()
-//	// names: ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM", ...]
+// ListSignalNames returns all canonical signal names in contract order.
 func (c *Catalog) ListSignalNames() ([]string, error) {
-	if err := c.load(); err != nil {
-		return nil, err
-	}
-
-	names := make([]string, len(c.config.Signals))
-	for i, signal := range c.config.Signals {
-		names[i] = signal.Name
+	all := sysprimscat.Signals()
+	names := make([]string, len(all))
+	for i := range all {
+		names[i] = all[i].Name
 	}
 	return names, nil
 }
 
-// MatchSignalNames returns signal names matching a glob pattern.
+// MatchSignalNames returns canonical signal names matching a glob pattern
+// ('*' and '?', ASCII case-insensitive) in contract order.
 //
-// Supports simple glob patterns:
-//   - * matches zero or more characters
-//   - ? matches exactly one character
-//   - Matching is case-insensitive
-//
-// Example:
-//
-//	matches, _ := catalog.MatchSignalNames("SIG*")    // All signals
-//	matches, _ = catalog.MatchSignalNames("*USR*")   // SIGUSR1, SIGUSR2
-//	matches, _ = catalog.MatchSignalNames("SIG???")  // SIGINT, SIGHUP (3-char suffix)
+// Patterns exceeding MaxSignalGlobPattern bytes after trimming return an empty slice.
 func (c *Catalog) MatchSignalNames(pattern string) ([]string, error) {
-	if err := c.load(); err != nil {
-		return nil, err
-	}
-
-	pattern = strings.TrimSpace(pattern)
-	if pattern == "" {
+	trimmed := strings.TrimSpace(pattern)
+	if trimmed == "" || len(trimmed) > MaxSignalGlobPattern {
 		return []string{}, nil
 	}
-
-	var matches []string
-	patternLower := strings.ToLower(pattern)
-
-	for _, signal := range c.config.Signals {
-		nameLower := strings.ToLower(signal.Name)
-		if globMatch(patternLower, nameLower) {
-			matches = append(matches, signal.Name)
-		}
-	}
-
-	return matches, nil
+	return sysprimscat.MatchSignalNames(trimmed), nil
 }
 
-// globMatch performs simple glob pattern matching.
-// Supports * (zero or more chars) and ? (exactly one char).
-// Both pattern and text should be pre-lowercased for case-insensitive matching.
-func globMatch(pattern, text string) bool {
-	px, tx := 0, 0
-	nextPx, nextTx := 0, -1
-
-	for tx < len(text) || px < len(pattern) {
-		if px < len(pattern) {
-			switch pattern[px] {
-			case '*':
-				// Try to match at current position, or advance text
-				nextPx = px
-				nextTx = tx + 1
-				px++
-				continue
-			case '?':
-				// Match exactly one character
-				if tx < len(text) {
-					px++
-					tx++
-					continue
-				}
-			default:
-				// Match literal character
-				if tx < len(text) && pattern[px] == text[tx] {
-					px++
-					tx++
-					continue
-				}
-			}
-		}
-
-		// Mismatch - backtrack if we have a saved * position
-		if nextTx > 0 && nextTx <= len(text) {
-			px = nextPx + 1
-			tx = nextTx
-			nextTx++
-			continue
-		}
-
-		return false
+// MatchSignalNames is the package-level glob matcher with MaxSignalGlobPattern cap.
+func MatchSignalNames(pattern string) []string {
+	trimmed := strings.TrimSpace(pattern)
+	if trimmed == "" || len(trimmed) > MaxSignalGlobPattern {
+		return []string{}
 	}
-
-	return true
+	return sysprimscat.MatchSignalNames(trimmed)
 }

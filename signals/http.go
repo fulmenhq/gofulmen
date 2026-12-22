@@ -1,310 +1,423 @@
 package signals
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
-	"os"
 	"strings"
-	"syscall"
-	"time"
-
-	"github.com/fulmenhq/gofulmen/internal/httpauth"
-	"golang.org/x/time/rate"
+	"sync"
 )
 
-// HTTPConfig configures the HTTP admin signal endpoint.
-type HTTPConfig struct {
-	// TokenAuth is the bearer token for authentication.
-	// If empty, token auth is disabled (not recommended for production).
-	TokenAuth string
+// MaxCorrelationIDLength bounds correlation IDs accepted by AdminSignalEndpoint.
+const MaxCorrelationIDLength = 128
 
-	// MTLSVerify enables mTLS certificate verification.
-	// Requires properly configured TLS on the HTTP server.
-	MTLSVerify bool
+// MaxAdminRequestBodyBytes bounds HTTP JSON request bodies decoded by AdminSignalEndpoint.
+const MaxAdminRequestBodyBytes int64 = 8192
 
-	// RateLimit is the maximum requests per minute.
-	// Default: 6 requests per minute
-	RateLimit int
-
-	// RateBurst is the burst size for rate limiting.
-	// Default: 3
-	RateBurst int
-
-	// Manager is the signal manager to dispatch signals to.
-	// If nil, uses the default manager.
-	Manager *Manager
-
-	// AllowedSignals restricts which signals can be requested.
-	//
-	// If nil/empty: preserves the current behavior (any supported signal present in
-	// the handler's signal map may be requested).
-	//
-	// Values are normalized (trimmed, case-insensitive, optional SIG prefix). Empty
-	// entries are ignored. If AllowedSignals is non-empty but all entries are empty,
-	// the handler will reject all signals.
-	AllowedSignals []string
-
-	// AllowClientGracePeriod controls whether grace_period_seconds from the request
-	// is used to set a context timeout.
-	//
-	// Default: false.
-	AllowClientGracePeriod bool
+// adminEndpointSignals maps accepted short signal tokens to canonical catalog signal IDs.
+var adminEndpointSignals = map[string]string{
+	"HUP":  "hup",
+	"TERM": "term",
+	"INT":  "int",
+	"QUIT": "quit",
+	"USR1": "usr1",
+	"USR2": "usr2",
 }
 
-// SignalRequest represents an HTTP signal request.
-type SignalRequest struct {
-	// Signal is the signal name (e.g., "SIGHUP", "SIGTERM").
+// AdminSignalDispatchFn is invoked when a POST /admin/signal request is accepted.
+// It receives the request context and the canonical catalog signal id
+// ("hup", "term", "int", "quit", "usr1", "usr2").
+type AdminSignalDispatchFn func(ctx context.Context, signalID string) error
+
+// EndpointLogFn receives structured audit events emitted by AdminSignalEndpoint.
+type EndpointLogFn func(event SignalEndpointLogEvent)
+
+// SignalEndpointRequest is the JSON request payload for POST /admin/signal.
+type SignalEndpointRequest struct {
+	// Signal is one of HUP, TERM, INT, QUIT, USR1, USR2 (with optional SIG prefix,
+	// ASCII case-insensitive).
 	Signal string `json:"signal"`
 
-	// Reason is an optional reason for sending the signal.
+	// Reason is an optional operator-provided reason.
 	Reason string `json:"reason,omitempty"`
 
-	// GracePeriodSeconds is the grace period for shutdown signals.
-	GracePeriodSeconds *int `json:"grace_period_seconds,omitempty"`
-
-	// Requester is an optional identifier for audit logging.
-	Requester string `json:"requester,omitempty"`
+	// CorrelationID is an optional request correlation identifier.
+	CorrelationID string `json:"correlation_id,omitempty"`
 }
 
-// SignalResponse represents an HTTP signal response.
-type SignalResponse struct {
-	// Success indicates whether the signal was processed successfully.
-	Success bool `json:"success"`
+// SignalEndpointMetadata carries optional HTTP-layer context for audit logging.
+type SignalEndpointMetadata struct {
+	SourceIP              string
+	AuthenticatedIdentity string
+}
 
-	// Message is a human-readable message.
+// SignalEndpointAccepted is the JSON response body for accepted requests (HTTP 202).
+type SignalEndpointAccepted struct {
+	Status        string `json:"status"`
+	Signal        string `json:"signal"`
+	CorrelationID string `json:"correlation_id,omitempty"`
+	Message       string `json:"message"`
+}
+
+// SignalEndpointErrorResponse is the JSON response body for rejected or failed requests.
+type SignalEndpointErrorResponse struct {
+	Status  string `json:"status"`
+	Error   string `json:"error"`
 	Message string `json:"message"`
-
-	// Signal is the signal that was processed.
-	Signal string `json:"signal,omitempty"`
-
-	// Error is an error message if processing failed.
-	Error string `json:"error,omitempty"`
 }
 
-// HTTPHandler provides an HTTP handler for the /admin/signal endpoint.
-type HTTPHandler struct {
-	config      HTTPConfig
-	manager     *Manager
-	rateLimiter *rate.Limiter
-	allowed     map[string]struct{}
+// SignalEndpointLogEvent is the structured audit event emitted after processing a request.
+type SignalEndpointLogEvent struct {
+	Signal                string
+	Reason                string
+	CorrelationID         string
+	SourceIP              string
+	AuthenticatedIdentity string
+	Status                string
+	Error                 string
 }
 
-// NewHTTPHandler creates a new HTTP signal handler with the given configuration.
+// AdminSignalEndpointConfig configures optional behavior on AdminSignalEndpoint.
+type AdminSignalEndpointConfig struct {
+	// AllowedSignals optionally restricts accepted signals to a subset of the
+	// catchable admin signal set (HUP, TERM, INT, QUIT, USR1, USR2).
+	// Empty/nil allows the full catchable admin signal set.
+	AllowedSignals []string
+
+	// Logger is an optional structured audit callback invoked for every request.
+	Logger EndpointLogFn
+}
+
+// AdminSignalEndpoint is the Fulmen POST /admin/signal request and HTTP adapter.
 //
-// Example:
+// It validates incoming signal requests against the catchable admin signal set,
+// normalizes correlation IDs, emits structured SignalEndpointLogEvent audit
+// events, and invokes a caller-supplied dispatcher callback with the canonical
+// catalog signal id ("hup", "term", etc.).
 //
-//	config := signals.HTTPConfig{
-//	    TokenAuth:  os.Getenv("SIGNAL_ADMIN_TOKEN"),
-//	    RateLimit:  6,
-//	    RateBurst:  3,
-//	}
-//	handler := signals.NewHTTPHandler(config)
-//	http.Handle("/admin/signal", handler)
-func NewHTTPHandler(config HTTPConfig) *HTTPHandler {
-	// Apply defaults
-	if config.RateLimit == 0 {
-		config.RateLimit = 6 // 6 requests per minute
+// SECURITY NOTICE: Unlike v0.3.x HTTPHandler (which included TokenAuth,
+// MTLSVerify, and a default 6 req/min rate limiter), AdminSignalEndpoint is
+// unauthenticated and unlimited on its own. Callers MUST wrap it with
+// authentication, TLS/mTLS, and rate-limiting middleware before exposing it.
+type AdminSignalEndpoint struct {
+	dispatcher AdminSignalDispatchFn
+	allowed    map[string]struct{}
+
+	mu     sync.RWMutex
+	logger EndpointLogFn
+}
+
+// NewAdminSignalEndpoint creates a new POST /admin/signal endpoint backed by dispatcher.
+// Passing a nil dispatcher causes dispatch requests to fail closed with HTTP 500.
+func NewAdminSignalEndpoint(dispatcher AdminSignalDispatchFn, cfg ...AdminSignalEndpointConfig) *AdminSignalEndpoint {
+	ep := &AdminSignalEndpoint{
+		dispatcher: dispatcher,
 	}
-	if config.RateBurst == 0 {
-		config.RateBurst = 3
+	if len(cfg) > 0 {
+		ep.logger = cfg[0].Logger
+		if len(cfg[0].AllowedSignals) > 0 {
+			allowed := make(map[string]struct{}, len(cfg[0].AllowedSignals))
+			for _, raw := range cfg[0].AllowedSignals {
+				if short, _, ok := normalizeAdminSignalToken(raw); ok {
+					allowed[short] = struct{}{}
+				}
+			}
+			ep.allowed = allowed
+		}
 	}
-	if config.Manager == nil {
-		config.Manager = GetDefaultManager()
+	return ep
+}
+
+// SetEndpointLogger installs or replaces the structured audit logger callback.
+func (e *AdminSignalEndpoint) SetEndpointLogger(fn EndpointLogFn) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.logger = fn
+}
+
+// ClearEndpointLogger removes any installed audit logger callback.
+func (e *AdminSignalEndpoint) ClearEndpointLogger() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.logger = nil
+}
+
+// HandleRequest validates req, emits an audit log event, and invokes the
+// dispatcher on valid requests. Returns (httpStatus, responseBody).
+func (e *AdminSignalEndpoint) HandleRequest(
+	ctx context.Context,
+	req SignalEndpointRequest,
+	meta SignalEndpointMetadata,
+) (int, any) {
+	safeReason := sanitizeLogField(req.Reason)
+	safeRawSignal := sanitizeLogField(req.Signal)
+
+	corrID, ok := normalizeCorrelationID(req.CorrelationID)
+	if !ok {
+		e.emitLog(SignalEndpointLogEvent{
+			Signal:                safeRawSignal,
+			Reason:                safeReason,
+			SourceIP:              meta.SourceIP,
+			AuthenticatedIdentity: meta.AuthenticatedIdentity,
+			Status:                "error",
+			Error:                 "invalid_correlation_id",
+		})
+		return http.StatusBadRequest, SignalEndpointErrorResponse{
+			Status:  "error",
+			Error:   "invalid_correlation_id",
+			Message: "correlation_id must be printable ASCII without control characters and at most 128 bytes",
+		}
 	}
 
-	// Create rate limiter (per-minute)
-	limiter := rate.NewLimiter(rate.Limit(float64(config.RateLimit)/60.0), config.RateBurst)
+	shortToken, canonicalID, valid := normalizeAdminSignalToken(req.Signal)
+	if !valid {
+		e.emitLog(SignalEndpointLogEvent{
+			Signal:                safeRawSignal,
+			Reason:                safeReason,
+			CorrelationID:         corrID,
+			SourceIP:              meta.SourceIP,
+			AuthenticatedIdentity: meta.AuthenticatedIdentity,
+			Status:                "error",
+			Error:                 "invalid_signal",
+		})
+		return http.StatusBadRequest, SignalEndpointErrorResponse{
+			Status:  "error",
+			Error:   "invalid_signal",
+			Message: "signal is not a valid catchable admin signal",
+		}
+	}
 
-	allowed := buildAllowedSignalSet(config.AllowedSignals)
+	if e.allowed != nil {
+		if _, permitted := e.allowed[shortToken]; !permitted {
+			e.emitLog(SignalEndpointLogEvent{
+				Signal:                shortToken,
+				Reason:                safeReason,
+				CorrelationID:         corrID,
+				SourceIP:              meta.SourceIP,
+				AuthenticatedIdentity: meta.AuthenticatedIdentity,
+				Status:                "error",
+				Error:                 "invalid_signal",
+			})
+			return http.StatusBadRequest, SignalEndpointErrorResponse{
+				Status:  "error",
+				Error:   "invalid_signal",
+				Message: fmt.Sprintf("signal %s is not allowed by endpoint policy", shortToken),
+			}
+		}
+	}
 
-	return &HTTPHandler{
-		config:      config,
-		manager:     config.Manager,
-		rateLimiter: limiter,
-		allowed:     allowed,
+	if e.dispatcher == nil {
+		e.emitLog(SignalEndpointLogEvent{
+			Signal:                shortToken,
+			Reason:                safeReason,
+			CorrelationID:         corrID,
+			SourceIP:              meta.SourceIP,
+			AuthenticatedIdentity: meta.AuthenticatedIdentity,
+			Status:                "error",
+			Error:                 "dispatch_failed",
+		})
+		return http.StatusInternalServerError, SignalEndpointErrorResponse{
+			Status:  "error",
+			Error:   "dispatch_failed",
+			Message: "signal dispatcher is not configured",
+		}
+	}
+
+	if err := e.dispatcher(ctx, canonicalID); err != nil {
+		e.emitLog(SignalEndpointLogEvent{
+			Signal:                shortToken,
+			Reason:                safeReason,
+			CorrelationID:         corrID,
+			SourceIP:              meta.SourceIP,
+			AuthenticatedIdentity: meta.AuthenticatedIdentity,
+			Status:                "error",
+			Error:                 fmt.Sprintf("dispatch_failed: %s", sanitizeLogField(err.Error())),
+		})
+		return http.StatusInternalServerError, SignalEndpointErrorResponse{
+			Status:  "error",
+			Error:   "dispatch_failed",
+			Message: "signal dispatch failed",
+		}
+	}
+
+	e.emitLog(SignalEndpointLogEvent{
+		Signal:                shortToken,
+		Reason:                safeReason,
+		CorrelationID:         corrID,
+		SourceIP:              meta.SourceIP,
+		AuthenticatedIdentity: meta.AuthenticatedIdentity,
+		Status:                "accepted",
+	})
+	return http.StatusAccepted, SignalEndpointAccepted{
+		Status:        "accepted",
+		Signal:        shortToken,
+		CorrelationID: corrID,
+		Message:       fmt.Sprintf("signal %s accepted for dispatch", shortToken),
 	}
 }
 
-// ServeHTTP implements http.Handler for the signal endpoint.
-func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Method check
+// ServeHTTP implements http.Handler for POST /admin/signal.
+func (e *AdminSignalEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	meta := SignalEndpointMetadata{
+		SourceIP: r.RemoteAddr,
+	}
+
 	if r.Method != http.MethodPost {
-		h.sendError(w, http.StatusMethodNotAllowed, "only POST requests are allowed")
+		e.emitLog(SignalEndpointLogEvent{
+			SourceIP: meta.SourceIP,
+			Status:   "error",
+			Error:    "method_not_allowed",
+		})
+		writeJSON(w, http.StatusMethodNotAllowed, SignalEndpointErrorResponse{
+			Status:  "error",
+			Error:   "method_not_allowed",
+			Message: "only POST requests are allowed",
+		})
 		return
 	}
 
-	// Rate limiting
-	if !h.rateLimiter.Allow() {
-		h.sendError(w, http.StatusTooManyRequests, "rate limit exceeded")
-		return
-	}
-
-	// Authentication
-	if !h.authenticate(r) {
-		h.sendError(w, http.StatusUnauthorized, "authentication failed")
-		return
-	}
-
-	// Parse request
-	var req SignalRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.sendError(w, http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
-		return
-	}
-
-	// Validate signal
-	if req.Signal == "" {
-		h.sendError(w, http.StatusBadRequest, "signal field is required")
-		return
-	}
-
-	// Map signal name to os.Signal
-	canonicalName, sig, err := h.parseSignal(req.Signal)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxAdminRequestBodyBytes))
 	if err != nil {
-		h.sendError(w, http.StatusBadRequest, fmt.Sprintf("invalid signal: %v", err))
-		return
-	}
-
-	// Allowlist check (if configured)
-	if h.allowed != nil {
-		if _, ok := h.allowed[canonicalName]; !ok {
-			h.sendError(w, http.StatusBadRequest, fmt.Sprintf("signal %s is not allowed", canonicalName))
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			e.emitLog(SignalEndpointLogEvent{
+				SourceIP: meta.SourceIP,
+				Status:   "error",
+				Error:    "request_too_large",
+			})
+			writeJSON(w, http.StatusRequestEntityTooLarge, SignalEndpointErrorResponse{
+				Status:  "error",
+				Error:   "request_too_large",
+				Message: "request body exceeds maximum allowed size",
+			})
 			return
 		}
-	}
-
-	// Check if signal is supported
-	if !Supports(sig) {
-		h.sendError(w, http.StatusBadRequest, fmt.Sprintf("signal %s is not supported on this platform", canonicalName))
+		e.emitLog(SignalEndpointLogEvent{
+			SourceIP: meta.SourceIP,
+			Status:   "error",
+			Error:    "invalid_request",
+		})
+		writeJSON(w, http.StatusBadRequest, SignalEndpointErrorResponse{
+			Status:  "error",
+			Error:   "invalid_request",
+			Message: "invalid JSON request body",
+		})
 		return
 	}
 
-	// Create context with grace period if specified
-	ctx := r.Context()
-	if h.config.AllowClientGracePeriod && req.GracePeriodSeconds != nil && *req.GracePeriodSeconds > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(*req.GracePeriodSeconds)*time.Second)
-		defer cancel()
+	dec := json.NewDecoder(bytes.NewReader(body))
+	var req SignalEndpointRequest
+	if err := dec.Decode(&req); err != nil {
+		e.emitLog(SignalEndpointLogEvent{
+			SourceIP: meta.SourceIP,
+			Status:   "error",
+			Error:    "invalid_request",
+		})
+		writeJSON(w, http.StatusBadRequest, SignalEndpointErrorResponse{
+			Status:  "error",
+			Error:   "invalid_request",
+			Message: "invalid JSON request body",
+		})
+		return
 	}
-
-	// Dispatch signal
-	if err := h.manager.handleSignal(ctx, sig); err != nil {
-		h.sendError(w, http.StatusInternalServerError, fmt.Sprintf("signal processing failed: %v", err))
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		e.emitLog(SignalEndpointLogEvent{
+			SourceIP: meta.SourceIP,
+			Status:   "error",
+			Error:    "invalid_request",
+		})
+		writeJSON(w, http.StatusBadRequest, SignalEndpointErrorResponse{
+			Status:  "error",
+			Error:   "invalid_request",
+			Message: "invalid JSON request body",
+		})
 		return
 	}
 
-	// Success response
-	h.sendSuccess(w, SignalResponse{
-		Success: true,
-		Message: fmt.Sprintf("signal %s processed successfully", canonicalName),
-		Signal:  canonicalName,
-	})
-}
-
-// authenticate checks the request authentication.
-func (h *HTTPHandler) authenticate(r *http.Request) bool {
-	// If no auth configured, allow (warning: not recommended for production)
-	if h.config.TokenAuth == "" && !h.config.MTLSVerify {
-		return true
-	}
-
-	// Token authentication
-	if h.config.TokenAuth != "" {
-		auth := r.Header.Get("Authorization")
-		if !httpauth.BearerTokenMatches(auth, h.config.TokenAuth) {
-			return false
+	if req.CorrelationID == "" {
+		if hdr := r.Header.Get("X-Correlation-ID"); hdr != "" {
+			req.CorrelationID = hdr
 		}
 	}
 
-	// mTLS verification (assumes TLS is configured on the server)
-	if h.config.MTLSVerify {
-		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-			return false
+	status, payload := e.HandleRequest(r.Context(), req, meta)
+	writeJSON(w, status, payload)
+}
+
+func (e *AdminSignalEndpoint) emitLog(ev SignalEndpointLogEvent) {
+	e.mu.RLock()
+	fn := e.logger
+	e.mu.RUnlock()
+	if fn != nil {
+		fn(ev)
+	}
+}
+
+func normalizeAdminSignalToken(raw string) (shortToken, canonicalID string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", false
+	}
+	upper := strings.ToUpper(trimmed)
+	upper = strings.TrimPrefix(upper, "SIG")
+	id, exists := adminEndpointSignals[upper]
+	if !exists {
+		return "", "", false
+	}
+	return upper, id, true
+}
+
+func normalizeCorrelationID(raw string) (string, bool) {
+	// Reject any control character in the original input before trimming
+	// (prevents leading/trailing CR, LF, or tab from being silently accepted).
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		if b < 0x20 || b == 0x7f {
+			return "", false
 		}
-		// Additional certificate verification would go here
 	}
-
-	return true
+	trimmed := strings.Trim(raw, " ")
+	if trimmed == "" {
+		return "", true
+	}
+	if len(trimmed) > MaxCorrelationIDLength {
+		return "", false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if b < 0x21 || b > 0x7e {
+			return "", false
+		}
+	}
+	return trimmed, true
 }
 
-// parseSignal converts a signal name to os.Signal.
-// It accepts common variants (trimmed, case-insensitive, optional SIG prefix).
-func (h *HTTPHandler) parseSignal(name string) (string, os.Signal, error) {
-	canonicalName, err := normalizeSignalName(name)
-	if err != nil {
-		return "", nil, err
+// sanitizeLogField strips ASCII control characters so untrusted reason/signal
+// inputs cannot inject newlines into line-oriented audit logs.
+func sanitizeLogField(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
 	}
-
-	sig, ok := httpSignalMap[canonicalName]
-	if !ok {
-		return "", nil, fmt.Errorf("unknown signal: %s", canonicalName)
-	}
-
-	return canonicalName, sig, nil
-}
-
-func normalizeSignalName(name string) (string, error) {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return "", fmt.Errorf("signal name is empty")
-	}
-
-	upper := strings.ToUpper(name)
-	if strings.HasPrefix(upper, "SIG") {
-		return upper, nil
-	}
-
-	// Accept common forms without prefix, e.g. "TERM" -> "SIGTERM".
-	return "SIG" + upper, nil
-}
-
-func buildAllowedSignalSet(allowed []string) map[string]struct{} {
-	if len(allowed) == 0 {
-		return nil
-	}
-
-	set := make(map[string]struct{}, len(allowed))
-	for _, s := range allowed {
-		canonical, err := normalizeSignalName(s)
-		if err != nil {
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c < 0x20 || c == 0x7f {
 			continue
 		}
-		set[canonical] = struct{}{}
+		b.WriteByte(c)
 	}
-
-	return set
+	return b.String()
 }
 
-var httpSignalMap = func() map[string]os.Signal {
-	base := map[string]os.Signal{
-		"SIGTERM": syscall.SIGTERM,
-		"SIGINT":  syscall.SIGINT,
-		"SIGHUP":  syscall.SIGHUP,
-		"SIGQUIT": syscall.SIGQUIT,
-	}
-
-	for name, sig := range platformSpecificSignals {
-		base[name] = sig
-	}
-
-	return base
-}()
-
-// sendError sends an error response.
-func (h *HTTPHandler) sendError(w http.ResponseWriter, status int, message string) {
+func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(SignalResponse{
-		Success: false,
-		Error:   message,
-	})
-}
-
-// sendSuccess sends a success response.
-func (h *HTTPHandler) sendSuccess(w http.ResponseWriter, resp SignalResponse) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(resp)
+	_ = json.NewEncoder(w).Encode(payload)
 }

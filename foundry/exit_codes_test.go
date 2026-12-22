@@ -192,66 +192,43 @@ func TestListExitCodesWithoutSignals(t *testing.T) {
 
 // TestExitCodeInfoFields verifies specific metadata fields.
 func TestExitCodeInfoFields(t *testing.T) {
-	// Test EXIT_CONFIG_INVALID has retry hint
 	info, found := GetExitCodeInfo(ExitConfigInvalid)
 	if !found {
 		t.Fatal("EXIT_CONFIG_INVALID not found")
 	}
-	if info.RetryHint == "" {
-		t.Error("EXIT_CONFIG_INVALID missing retry hint")
+	if info.Category != "configuration" {
+		t.Errorf("EXIT_CONFIG_INVALID category=%q, want configuration", info.Category)
 	}
 
-	// Test EXIT_PORT_IN_USE has BSD equivalent
-	info, found = GetExitCodeInfo(ExitPortInUse)
+	usageInfo, found := GetExitCodeInfo(ExitUsage)
 	if !found {
-		t.Fatal("EXIT_PORT_IN_USE not found")
+		t.Fatal("EXIT_USAGE not found")
 	}
-	// BSD equivalent may or may not be present - just verify field exists
-	_ = info.BSDEquivalent
+	if usageInfo.BSDEquivalent != "EX_USAGE" {
+		t.Errorf("EXIT_USAGE BSDEquivalent=%q, want EX_USAGE", usageInfo.BSDEquivalent)
+	}
 
-	// Test simplified mode mappings structure
-	// (Actual presence depends on catalog content - will test mapping logic in simplified_modes_test.go)
 	info, found = GetExitCodeInfo(ExitFailure)
 	if !found {
 		t.Fatal("EXIT_FAILURE not found")
 	}
-	// Simplified modes are optional - just verify the fields exist (may be nil)
-	_ = info.SimplifiedBasic
-	_ = info.SimplifiedSeverity
+	if info.SimplifiedBasic == nil || *info.SimplifiedBasic != 1 {
+		t.Errorf("EXIT_FAILURE SimplifiedBasic=%v, want 1", info.SimplifiedBasic)
+	}
+	if info.SimplifiedSeverity != nil {
+		t.Errorf("EXIT_FAILURE SimplifiedSeverity=%v, want nil (unmapped)", *info.SimplifiedSeverity)
+	}
 }
 
-// TestCatalogLoadingFailure verifies error handling is present.
-// This test documents expected behavior if catalog loading fails.
+// TestCatalogLoadingBehavior verifies sysprims/catalog static exit-code tables are populated.
 func TestCatalogLoadingBehavior(t *testing.T) {
-	// The catalog loads in init() and panics on failure.
-	// If we reach this test, the catalog loaded successfully.
-	// This test verifies that behavior is consistent.
-
-	if catalog == nil {
-		t.Fatal("catalog is nil - should have been loaded in init()")
+	codes := ListExitCodes()
+	if len(codes) == 0 {
+		t.Fatal("ListExitCodes returned empty slice")
 	}
-
-	if loadErr != nil {
-		t.Fatalf("catalog load error should be nil, got: %v", loadErr)
-	}
-
-	if len(codeInfoMap) == 0 {
-		t.Error("codeInfoMap is empty after successful load")
-	}
-
-	if len(nameInfoMap) == 0 {
-		t.Error("nameInfoMap is empty after successful load")
-	}
-
-	// Verify catalog has expected structure
-	if catalog.Version == "" {
-		t.Error("catalog version is empty")
-	}
-	if len(catalog.Categories) == 0 {
-		t.Error("catalog has no categories")
-	}
-	if len(catalog.SimplifiedModes) == 0 {
-		t.Error("catalog has no simplified modes")
+	cats := ExitCategories()
+	if len(cats) == 0 {
+		t.Fatal("ExitCategories returned empty slice")
 	}
 }
 

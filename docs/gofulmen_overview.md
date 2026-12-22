@@ -317,44 +317,46 @@ func main() {
 package main
 
 import (
-    "context"
-    "github.com/fulmenhq/gofulmen/signals"
     "github.com/fulmenhq/gofulmen/logging"
+    "github.com/fulmenhq/gofulmen/signals"
+    "go.uber.org/zap"
 )
 
 func main() {
-    logger := logging.New("myapp", logging.WithProfile(logging.ProfileSimple))
-    ctx := context.Background()
+    logger, _ := logging.New(logging.DefaultConfig("myapp"))
 
-    // Register cleanup handlers (execute in LIFO order)
-    signals.OnShutdown(func(ctx context.Context) error {
+    // Fulmen standard manager (sysprims-backed; adds 5s INT / 30s TERM grace + double-tap)
+    mgr, err := signals.FulmenDefaultManager()
+    if err != nil {
+        logger.Error("Signal manager init failed", zap.Error(err))
+        return
+    }
+
+    // Register cleanup hooks (execute in LIFO order; all hooks run)
+    mgr.OnShutdown(func() {
         logger.Info("Flushing buffers...")
-        return logger.Flush()
+        _ = logger.Sync()
     })
 
-    signals.OnShutdown(func(ctx context.Context) error {
+    mgr.OnShutdown(func() {
         logger.Info("Closing database...")
-        return db.Close()
+        _ = db.Close()
     })
 
-    // Register config reload handler
-    signals.OnReload(func(ctx context.Context) error {
+    // Register Unix config reload handler (keeps manager running)
+    _, _ = mgr.Handle("hup", func(_ string) {
         logger.Info("Reloading configuration...")
-        return config.Reload()
-    })
-
-    // Enable double-tap for force quit
-    signals.EnableDoubleTap(signals.DoubleTapConfig{
-        Window:  2 * time.Second,
-        Message: "Press Ctrl+C again to force quit",
+        _ = config.Reload()
     })
 
     logger.Info("Service started. Press Ctrl+C to shutdown gracefully.")
 
-    // Start listening for signals (blocks until signal received)
-    if err := signals.Listen(ctx); err != nil {
-        logger.Error("Signal handling failed", logging.WithError(err))
+    if _, err := mgr.Start(); err != nil {
+        logger.Error("Signal handling failed", zap.Error(err))
+        return
     }
+    defer mgr.Stop()
+    mgr.Wait()
 }
 ```
 

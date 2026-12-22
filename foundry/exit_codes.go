@@ -1,113 +1,130 @@
 // Package foundry provides standardized exit codes and metadata for Fulmen ecosystem applications.
 //
-// This file re-exports exit code constants from github.com/fulmenhq/crucible/foundry,
-// which are generated from the canonical Foundry exit codes catalog.
-//
-// Re-exporting through gofulmen/foundry provides:
-// - API stability if Crucible package paths change
-// - Additional metadata and platform-specific helpers
-// - Simplified mode mapping and BSD compatibility
-//
-// For the authoritative catalog and generation source, see:
-// - Catalog: config/library/foundry/exit-codes.yaml in Crucible
-// - Generator: scripts/codegen/generate-exit-codes.ts in Crucible
+// Exit code constants and catalog lookups are backed by github.com/3leaps/sysprims/catalog
+// (compiled-in static tables generated from the pinned process-catalog contract).
+// No runtime YAML parsing is performed.
 package foundry
 
-import crucible "github.com/fulmenhq/crucible/foundry"
+import (
+	sysprimscat "github.com/3leaps/sysprims/catalog"
+)
 
 // ExitCode represents a standardized exit code from the Foundry catalog.
 // It is an alias for int to maintain compatibility with os.Exit() and standard library.
 type ExitCode = int
 
-// Re-export all exit code constants from Crucible's generated bindings.
-// These constants are generated from config/library/foundry/exit-codes.yaml.
+// Re-exported sysprims/catalog exit-code types.
+type (
+	ExitCodeEntry     = sysprimscat.ExitCode
+	ExitCategory      = sysprimscat.ExitCategory
+	ShellPresentation = sysprimscat.ShellPresentation
+	ShellProjection   = sysprimscat.ShellProjection
+	BsdSysexits       = sysprimscat.BsdSysexits
+	BsdCode           = sysprimscat.BsdCode
+	MappedCode        = sysprimscat.MappedCode
+	MappingQuality    = sysprimscat.MappingQuality
+	ExitProfile       = sysprimscat.ExitProfile
+	ProfileComparison = sysprimscat.ProfileComparison
+)
+
+// Re-exported sysprims/catalog exit profiles and mapping qualities.
+const (
+	ProfileFulmen      = sysprimscat.ProfileFulmen
+	ProfileBsdSysexits = sysprimscat.ProfileBsdSysexits
+	QualityExact       = sysprimscat.QualityExact
+	QualityPartial     = sysprimscat.QualityPartial
+)
+
+// Re-exported sysprims/catalog exit-code helpers.
+var (
+	CompareProfileCode          = sysprimscat.CompareProfileCode
+	ShellPresentationConvention = sysprimscat.ShellPresentationConvention
+	BsdSysexitsProfile          = sysprimscat.BsdSysexitsProfile
+	ShellSignalExitCode         = sysprimscat.ShellSignalExitCode
+	ExitCategories              = sysprimscat.ExitCategories
+)
+
+// Re-export all Fulmen exit code constants from sysprims/catalog.
 const (
 	// Standard Exit Codes (0-1)
-	// POSIX standard success and generic failure codes
-	ExitSuccess = crucible.ExitSuccess
-	ExitFailure = crucible.ExitFailure
+	ExitSuccess = sysprimscat.ExitSuccess
+	ExitFailure = sysprimscat.ExitFailure
 
 	// Networking & Port Management (10-19)
-	// Network-related failures (ports, connectivity, etc.)
-	ExitPortInUse              = crucible.ExitPortInUse
-	ExitPortRangeExhausted     = crucible.ExitPortRangeExhausted
-	ExitInstanceAlreadyRunning = crucible.ExitInstanceAlreadyRunning
-	ExitNetworkUnreachable     = crucible.ExitNetworkUnreachable
-	ExitConnectionRefused      = crucible.ExitConnectionRefused
-	ExitConnectionTimeout      = crucible.ExitConnectionTimeout
+	ExitPortInUse              = sysprimscat.ExitPortInUse
+	ExitPortRangeExhausted     = sysprimscat.ExitPortRangeExhausted
+	ExitInstanceAlreadyRunning = sysprimscat.ExitInstanceAlreadyRunning
+	ExitNetworkUnreachable     = sysprimscat.ExitNetworkUnreachable
+	ExitConnectionRefused      = sysprimscat.ExitConnectionRefused
+	ExitConnectionTimeout      = sysprimscat.ExitConnectionTimeout
 
 	// Configuration & Validation (20-29)
-	// Configuration errors, validation failures, version mismatches
-	ExitConfigInvalid       = crucible.ExitConfigInvalid
-	ExitMissingDependency   = crucible.ExitMissingDependency
-	ExitSsotVersionMismatch = crucible.ExitSsotVersionMismatch
-	ExitConfigFileNotFound  = crucible.ExitConfigFileNotFound
-	ExitEnvironmentInvalid  = crucible.ExitEnvironmentInvalid
+	ExitConfigInvalid       = sysprimscat.ExitConfigInvalid
+	ExitMissingDependency   = sysprimscat.ExitMissingDependency
+	ExitSsotVersionMismatch = sysprimscat.ExitSsotVersionMismatch
+	ExitConfigFileNotFound  = sysprimscat.ExitConfigFileNotFound
+	ExitEnvironmentInvalid  = sysprimscat.ExitEnvironmentInvalid
 
 	// Runtime Errors (30-39)
-	// Errors during normal operation (health checks, database, etc.)
-	ExitHealthCheckFailed          = crucible.ExitHealthCheckFailed
-	ExitDatabaseUnavailable        = crucible.ExitDatabaseUnavailable
-	ExitExternalServiceUnavailable = crucible.ExitExternalServiceUnavailable
-	ExitResourceExhausted          = crucible.ExitResourceExhausted
-	ExitOperationTimeout           = crucible.ExitOperationTimeout
+	ExitHealthCheckFailed          = sysprimscat.ExitHealthCheckFailed
+	ExitDatabaseUnavailable        = sysprimscat.ExitDatabaseUnavailable
+	ExitExternalServiceUnavailable = sysprimscat.ExitExternalServiceUnavailable
+	ExitResourceExhausted          = sysprimscat.ExitResourceExhausted
+	ExitOperationTimeout           = sysprimscat.ExitOperationTimeout
 
 	// Command-Line Usage Errors (40-49)
-	// Invalid arguments, missing required flags, usage errors
-	ExitInvalidArgument         = crucible.ExitInvalidArgument
-	ExitMissingRequiredArgument = crucible.ExitMissingRequiredArgument
-	ExitUsage                   = crucible.ExitUsage
+	ExitInvalidArgument         = sysprimscat.ExitInvalidArgument
+	ExitMissingRequiredArgument = sysprimscat.ExitMissingRequiredArgument
+	ExitUsage                   = sysprimscat.ExitUsage
 
 	// Permissions & File Access (50-59)
-	// Permission denied, file not found, access errors
-	ExitPermissionDenied  = crucible.ExitPermissionDenied
-	ExitFileNotFound      = crucible.ExitFileNotFound
-	ExitDirectoryNotFound = crucible.ExitDirectoryNotFound
-	ExitFileReadError     = crucible.ExitFileReadError
-	ExitFileWriteError    = crucible.ExitFileWriteError
+	ExitPermissionDenied  = sysprimscat.ExitPermissionDenied
+	ExitFileNotFound      = sysprimscat.ExitFileNotFound
+	ExitDirectoryNotFound = sysprimscat.ExitDirectoryNotFound
+	ExitFileReadError     = sysprimscat.ExitFileReadError
+	ExitFileWriteError    = sysprimscat.ExitFileWriteError
 
 	// Data & Processing Errors (60-69)
-	// Data validation, parsing, transformation failures
-	ExitDataInvalid          = crucible.ExitDataInvalid
-	ExitParseError           = crucible.ExitParseError
-	ExitTransformationFailed = crucible.ExitTransformationFailed
-	ExitDataCorrupt          = crucible.ExitDataCorrupt
+	ExitDataInvalid          = sysprimscat.ExitDataInvalid
+	ExitParseError           = sysprimscat.ExitParseError
+	ExitTransformationFailed = sysprimscat.ExitTransformationFailed
+	ExitDataCorrupt          = sysprimscat.ExitDataCorrupt
 
 	// Security & Authentication (70-79)
-	// Authentication failures, authorization errors, security violations
-	ExitAuthenticationFailed = crucible.ExitAuthenticationFailed
-	ExitAuthorizationFailed  = crucible.ExitAuthorizationFailed
-	ExitSecurityViolation    = crucible.ExitSecurityViolation
-	ExitCertificateInvalid   = crucible.ExitCertificateInvalid
+	ExitAuthenticationFailed = sysprimscat.ExitAuthenticationFailed
+	ExitAuthorizationFailed  = sysprimscat.ExitAuthorizationFailed
+	ExitSecurityViolation    = sysprimscat.ExitSecurityViolation
+	ExitCertificateInvalid   = sysprimscat.ExitCertificateInvalid
 
 	// Observability & Monitoring (80-89)
-	// Observability infrastructure failures
-	ExitMetricsUnavailable      = crucible.ExitMetricsUnavailable
-	ExitTracingFailed           = crucible.ExitTracingFailed
-	ExitLoggingFailed           = crucible.ExitLoggingFailed
-	ExitAlertSystemFailed       = crucible.ExitAlertSystemFailed
-	ExitStructuredLoggingFailed = crucible.ExitStructuredLoggingFailed
+	ExitMetricsUnavailable      = sysprimscat.ExitMetricsUnavailable
+	ExitTracingFailed           = sysprimscat.ExitTracingFailed
+	ExitLoggingFailed           = sysprimscat.ExitLoggingFailed
+	ExitAlertSystemFailed       = sysprimscat.ExitAlertSystemFailed
+	ExitStructuredLoggingFailed = sysprimscat.ExitStructuredLoggingFailed
 
 	// Testing & Validation (91-99)
-	// Test execution outcomes and validation failures
-	ExitTestFailure             = crucible.ExitTestFailure
-	ExitTestError               = crucible.ExitTestError
-	ExitTestInterrupted         = crucible.ExitTestInterrupted
-	ExitTestUsageError          = crucible.ExitTestUsageError
-	ExitTestNoTestsCollected    = crucible.ExitTestNoTestsCollected
-	ExitCoverageThresholdNotMet = crucible.ExitCoverageThresholdNotMet
+	ExitTestFailure             = sysprimscat.ExitTestFailure
+	ExitTestError               = sysprimscat.ExitTestError
+	ExitTestInterrupted         = sysprimscat.ExitTestInterrupted
+	ExitTestUsageError          = sysprimscat.ExitTestUsageError
+	ExitTestNoTestsCollected    = sysprimscat.ExitTestNoTestsCollected
+	ExitCoverageThresholdNotMet = sysprimscat.ExitCoverageThresholdNotMet
+
+	// Shell & Timeout Conventions (124-127)
+	ExitTimeout         = sysprimscat.ExitTimeout
+	ExitTimeoutInternal = sysprimscat.ExitTimeoutInternal
+	ExitCannotExecute   = sysprimscat.ExitCannotExecute
+	ExitNotFound        = sysprimscat.ExitNotFound
 
 	// Signal-Induced Exits (128-165)
-	// Process terminated by Unix signals (128+N pattern)
-	// NOTE: These codes are POSIX-specific and may not be supported on Windows.
-	// Use SupportsSignalExitCodes() to check platform compatibility.
-	ExitSignalHup  = crucible.ExitSignalHup
-	ExitSignalInt  = crucible.ExitSignalInt
-	ExitSignalQuit = crucible.ExitSignalQuit
-	ExitSignalKill = crucible.ExitSignalKill
-	ExitSignalPipe = crucible.ExitSignalPipe
-	ExitSignalAlrm = crucible.ExitSignalAlrm
-	ExitSignalTerm = crucible.ExitSignalTerm
-	ExitSignalUsr1 = crucible.ExitSignalUsr1
-	ExitSignalUsr2 = crucible.ExitSignalUsr2
+	ExitSignalHup  = sysprimscat.ExitSignalHup
+	ExitSignalInt  = sysprimscat.ExitSignalInt
+	ExitSignalQuit = sysprimscat.ExitSignalQuit
+	ExitSignalKill = sysprimscat.ExitSignalKill
+	ExitSignalPipe = sysprimscat.ExitSignalPipe
+	ExitSignalAlrm = sysprimscat.ExitSignalAlrm
+	ExitSignalTerm = sysprimscat.ExitSignalTerm
+	ExitSignalUsr1 = sysprimscat.ExitSignalUsr1
+	ExitSignalUsr2 = sysprimscat.ExitSignalUsr2
 )
