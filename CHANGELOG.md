@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-22
+
+### Security
+
+- **logging**: Redaction middleware now replaces sensitive structured fields instead of appending a redacted copy alongside the original plaintext value, and routes `With`-bound and static fields through redaction before encoding. **Important:** gofulmen v0.3.6 and earlier wrote redacted structured fields and `With`-bound fields in plaintext; consumers who relied on structured-field redaction should review retained logs produced under v0.3.6 and earlier.
+- **logging**: Protected panic diagnostics and rich-error companion fields (`<key>Verbose`, `<key>Causes`) with exact provenance and scoped custom-marshaler companion inference when built-in redaction is active.
+
+### Changed
+
+- **logging output**: When middleware is active, caller fields named `timestamp`, `severity`, `logger`, `message`, or `stacktrace` are now dropped instead of emitted as duplicate keys; repeated field keys keep only the last value; structured fields are emitted in sorted key order; and with built-in redaction enabled, custom-marshaler string keys ending in `Error` emit fixed diagnostic text (`log field encoding failed`) and inferred `<key>Verbose`/`<key>Causes` companions for protected sources are removed (see `logging/README.md`).
+- **Go floor**: Raised `go.mod` and tool detection minimum from Go 1.25.5 / 1.26.9 to Go 1.26.12 with `GOTOOLCHAIN=local` enforced in CI.
+- **Tooling**: Updated `goneat` to v0.6.12, pinned CI runner `goneat-tools-runner-glibc:v0.5.20` by digest, pinned `go-licenses/v2` v2.0.1 and `golangci-lint/v2` v2.14.0, and aligned `scripts/license.sh` with the active `GOROOT`.
+- **Dependencies**: Refreshed cooled direct and indirect dependencies (`doublestar/v4` v4.10.7, `go-runewidth` v0.0.33, `golang.org/x/mod` v0.44.0, `golang.org/x/text` v0.45.0, `golang.org/x/time` v0.16.0, `uax29/v2` v2.7.0, `cpuid/v2` v2.4.2, `multierr` v1.11.0, `go.yaml.in/yaml/v3` v3.0.6, `golang.org/x/sys` v0.51.0) and removed the expired `doublestar` cooling waiver. Crucible remains at v0.4.19.
+
 ## [0.3.6] - 2026-09-21
 
 ### Added
