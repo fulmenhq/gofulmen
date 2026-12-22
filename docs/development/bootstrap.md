@@ -12,7 +12,7 @@ Gofulmen is the Go implementation of Fulmen helper libraries, providing Go-idiom
 
 ## Prerequisites Met
 
-- Go 1.23+ installed
+- Go 1.26.12+ installed
 - make available
 - Access to sibling repositories: ../crucible, ../goneat
 - goneat CLI (installed via bootstrap)
@@ -118,7 +118,7 @@ go tool cover -html=coverage.out -o coverage.html
 
 ```bash
 # Install go-licenses tool
-go install github.com/google/go-licenses@latest
+go install github.com/google/go-licenses/v2@v2.0.1
 
 # Generate license inventory
 make license-inventory
