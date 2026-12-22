@@ -878,6 +878,77 @@ logger.WithFields(map[string]any{
 
 **Note:** Redaction is **opt-in** - no redaction occurs unless explicitly configured. This preserves backward compatibility.
 
+**Marshaler diagnostics with redaction enabled:** When an enabled built-in
+`redaction`, `redact-secrets`, or `redact-pii` middleware is present, captured
+marshaler failures use the content-free diagnostic `log field encoding failed`.
+During object and inline marshaling, string keys ending in the case-sensitive
+suffix `Error` (including `Error` itself) are reserved for these diagnostics.
+This applies inside nested objects, array objects, namespaces, and fields bound
+with `With`.
+
+Zap's encoder interface cannot distinguish a generated diagnostic from an
+application's explicit `AddString("requestError", value)`. Both values are
+replaced in this mode, even when the marshaler succeeds. Use a different key
+for application strings that must retain their contents. Ordinary call-site
+string fields, reflected-map properties, and non-string fields are not subject
+to this suffix reservation; configured redaction policies still apply to them.
+This is not general detection of secrets in arbitrary application values.
+
+Without an active built-in redactor—including correlation-only configurations
+and disabled redaction middleware—diagnostic text and application `*Error`
+strings are preserved. Custom middleware alone does not enable this behavior.
+
+**Rich-error companions:** For a known Zap error field, generated
+`<key>Verbose` and `<key>Causes` fields retain their relationship to the source.
+They are removed if middleware redacts, replaces, or removes that source.
+Separately supplied caller fields, including later same-name overrides, remain
+independent.
+
+Custom object/inline marshalers do not expose that exact relationship through
+Zap's encoder interface. Within their output, sibling `<key>Verbose` and
+`<key>Causes` fields are conservatively treated as companions when both they and
+the source came from marshaler writes in the same object or namespace. They are
+removed only when an active built-in redactor selects the source key or actually
+redacts its value. An unrelated middleware transformation or removal alone does
+not trigger this inference. This also covers objects in arrays and fields bound
+with `With` or supplied as static fields.
+
+This intentionally removes application-authored lookalikes at that boundary:
+the encoder cannot distinguish them from Zap-generated rich-error fields.
+It is not a global `Verbose`/`Causes` suffix filter: known independent caller
+fields, reflected-map properties, and fields in a different object/namespace
+are not inferred companions. No-redaction, correlation-only, and disabled-redactor
+configurations retain their existing values.
+
+For diagnostics intended to remain independent, use an independent name or a
+separate object. For example, inside an object marshaler:
+
+```go
+enc.AddString("password", password)
+enc.AddString("passwordVerbose", detail) // removed when password is protected
+enc.AddString("diagnosticText", independentDetail) // independent name
+return enc.AddObject("diagnostics", zapcore.ObjectMarshalerFunc(func(enc zapcore.ObjectEncoder) error {
+    enc.AddString("passwordVerbose", independentDetail) // separate object
+    return nil
+}))
+```
+
+Configured key/value policies still apply to independent diagnostics. This rule
+does not identify arbitrary secret content, cover custom-only redactors, or
+protect arbitrary values introduced after the redaction stage.
+
+When middleware is active (including `STRUCTURED` and `ENTERPRISE` profiles),
+structured field output follows these serialization rules:
+
+- Encoder-owned entry keys (`timestamp`, `severity`, `logger`, `message`, and
+  `stacktrace`) supplied as caller fields are dropped rather than emitted as
+  duplicate keys.
+- Repeated field keys keep only the last value, and structured fields are
+  emitted in sorted key order.
+- Caller-supplied envelope alias spellings (such as `trace_id`, `request_id`,
+  `user_id`) are emitted alongside their canonical camelCase names (`traceId`,
+  `requestId`, `userId`), both carrying the processed value.
+
 #### Throttling Middleware
 
 Rate-limits log output to prevent flooding.

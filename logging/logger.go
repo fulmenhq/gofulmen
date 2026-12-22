@@ -648,13 +648,21 @@ type middlewareCore struct {
 	pipeline        *MiddlewarePipeline
 	config          *LoggerConfig
 	telemetrySystem interface{}
+	bound           *fieldSnapshot
 }
 
 // Write executes middleware pipeline and writes enriched/filtered events
 func (c *middlewareCore) Write(entry zapcore.Entry, fields []zapcore.Field) error {
-	event := NewLogEvent(entry, fields, c.config)
+	snapshot := newFieldSnapshot()
+	snapshot.redactDiagnostics = c.pipeline.hasRedaction()
+	if c.bound != nil {
+		snapshot = c.bound.clone()
+	}
+	snapshot.addFields(fields)
+	values := snapshot.values()
+	event := newLogEventFromValues(entry, values, c.config)
 
-	processedEvent := c.pipeline.Process(event)
+	processedEvent := c.pipeline.processFields(event, values, snapshot)
 
 	if processedEvent == nil {
 		return nil
@@ -664,18 +672,26 @@ func (c *middlewareCore) Write(entry zapcore.Entry, fields []zapcore.Field) erro
 		entry.Message = processedEvent.Message
 	}
 
-	enrichedFields := eventToZapFields(processedEvent, fields)
+	enrichedFields := eventToZapFields(processedEvent, snapshot)
 
 	return c.Core.Write(entry, enrichedFields)
 }
 
-// With adds fields to the core (pass through)
+// With snapshots bound fields without sending them to the inner core. They
+// participate in the full pipeline on every write, alongside call-site fields.
 func (c *middlewareCore) With(fields []zapcore.Field) zapcore.Core {
+	bound := newFieldSnapshot()
+	bound.redactDiagnostics = c.pipeline.hasRedaction()
+	if c.bound != nil {
+		bound = c.bound.clone()
+	}
+	bound.addFields(fields)
 	return &middlewareCore{
-		Core:            c.Core.With(fields),
+		Core:            c.Core,
 		pipeline:        c.pipeline,
 		config:          c.config,
 		telemetrySystem: c.telemetrySystem,
+		bound:           bound,
 	}
 }
 
@@ -688,55 +704,34 @@ func (c *middlewareCore) Check(entry zapcore.Entry, checkedEntry *zapcore.Checke
 }
 
 // eventToZapFields converts processed LogEvent back to zap fields
-func eventToZapFields(event *LogEvent, originalFields []zapcore.Field) []zapcore.Field {
-	// Start with original fields as base
-	fields := make([]zapcore.Field, 0, len(originalFields)+10)
-	fields = append(fields, originalFields...)
+func eventToZapFields(event *LogEvent, snapshot *fieldSnapshot) []zapcore.Field {
+	// The processed event is authoritative: original fields may only supply
+	// encoding information, never restore removed or transformed values.
+	values := make(map[string]any, len(event.Context)+10)
 
-	// Add correlation ID if set by middleware
-	if event.CorrelationID != "" {
-		fields = append(fields, zap.String("correlationId", event.CorrelationID))
-	}
-
-	// Add request ID if present
-	if event.RequestID != "" {
-		fields = append(fields, zap.String("requestId", event.RequestID))
-	}
-
-	// Add trace/span IDs if present
-	if event.TraceID != "" {
-		fields = append(fields, zap.String("traceId", event.TraceID))
-	}
-	if event.SpanID != "" {
-		fields = append(fields, zap.String("spanId", event.SpanID))
-	}
-
-	// Add operation if present
-	if event.Operation != "" {
-		fields = append(fields, zap.String("operation", event.Operation))
-	}
-
-	// Add duration if present
-	if event.DurationMs != nil {
-		fields = append(fields, zap.Float64("durationMs", *event.DurationMs))
-	}
-
-	// Add user ID if present
-	if event.UserID != "" {
-		fields = append(fields, zap.String("userId", event.UserID))
-	}
-
-	// Add context fields if any
-	if len(event.Context) > 0 {
-		for k, v := range event.Context {
-			fields = append(fields, zap.Any(k, v))
+	// The bridge reconciles envelope changes at each middleware boundary.
+	// Never recover an error tree (or any other value) from the input snapshot.
+	// Preserve caller-supplied envelope alias spellings (e.g., trace_id) alongside
+	// their canonical envelope names (e.g., traceId), both from processed values.
+	for _, key := range sortedFieldKeys(event.Context) {
+		val := event.Context[key]
+		values[key] = val
+		if canonical := canonicalEnvelopeKey(key); canonical != key {
+			if _, exists := event.Context[canonical]; !exists {
+				values[canonical] = val
+			}
 		}
 	}
 
 	// Add redaction flags if present (for observability)
 	if len(event.RedactionFlags) > 0 {
-		fields = append(fields, zap.Strings("redactionFlags", event.RedactionFlags))
+		values["redactionFlags"] = event.RedactionFlags
+	}
+	// These keys belong to the entry encoder, not the structured field set.
+	// Emitting caller fields with the same names would recreate duplicate keys.
+	for _, key := range []string{"timestamp", "severity", "logger", "message", "stacktrace"} {
+		delete(values, key)
 	}
 
-	return fields
+	return snapshot.fieldsFor(values)
 }

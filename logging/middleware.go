@@ -23,6 +23,36 @@ type MiddlewarePipeline struct {
 	middleware []Middleware
 }
 
+// hasRedaction enables diagnostic protection only for active built-in
+// redactors, not arbitrary middleware (including automatic correlation).
+func (p *MiddlewarePipeline) hasRedaction() bool {
+	for _, middleware := range p.middleware {
+		if activeBuiltinRedactor(middleware) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func activeBuiltinRedactor(middleware Middleware) Middleware {
+	for {
+		override, ok := middleware.(*middlewareOrderOverride)
+		if !ok {
+			break
+		}
+		middleware = override.Middleware
+	}
+	switch redactor := middleware.(type) {
+	case *RedactionMiddleware:
+		if redactor.enabled {
+			return redactor
+		}
+	case *RedactSecretsMiddleware, *RedactPIIMiddleware:
+		return redactor
+	}
+	return nil
+}
+
 func NewMiddlewarePipeline(middleware []Middleware) *MiddlewarePipeline {
 	sorted := make([]Middleware, len(middleware))
 	copy(sorted, middleware)

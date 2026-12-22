@@ -81,6 +81,18 @@ func NewRedactionMiddleware(config *RedactionConfig, priority int) (*RedactionMi
 	for _, field := range config.Fields {
 		fieldMap[strings.ToLower(field)] = true
 	}
+	// Envelope aliases represent the same output field. A policy written in
+	// either spelling must protect both before canonical output naming.
+	for _, group := range envelopeFieldGroups {
+		for _, name := range group {
+			if fieldMap[strings.ToLower(name)] {
+				for _, alias := range group {
+					fieldMap[strings.ToLower(alias)] = true
+				}
+				break
+			}
+		}
+	}
 
 	return &RedactionMiddleware{
 		priority:       priority,
