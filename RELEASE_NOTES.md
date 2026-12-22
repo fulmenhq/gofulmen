@@ -4,6 +4,45 @@ This document tracks release notes and checklists for gofulmen releases.
 
 > **Convention**: Keep only latest 3 releases here to prevent file bloat. Older releases are archived in `docs/releases/`.
 
+## [0.3.7] - 2026-12-22
+
+### Logging redaction fix and Go 1.26.12 toolchain refresh
+
+**Release Type**: Patch Release (Security Fix + Toolchain Refresh)
+
+#### Overview
+
+This release fixes structured-field and `With`-bound field redaction in `logging`, raises the Go library floor to 1.26.12, updates `goneat` to v0.6.12 and the CI runner to v0.5.20 (digest-pinned), and refreshes cooled dependencies.
+
+#### Security Notice
+
+**gofulmen v0.3.6 and earlier wrote redacted structured fields and `With`-bound fields in plaintext.** Consumers who relied on structured-field redaction should review retained logs produced under v0.3.6 and earlier.
+
+#### Highlights
+
+- **logging**: Redaction middleware now replaces sensitive structured fields in place (emitting each key once) and routes `With`-bound and static fields through redaction before encoding. Preserves untouched typed zap encoding and single evaluation of stateful marshalers; protects panic diagnostics and rich-error companions (`<key>Verbose`, `<key>Causes`) with exact provenance and scoped custom-marshaler inference.
+- **Go 1.26.12 & Tooling**: Raised `go.mod` and tool detection to Go 1.26.12 with `GOTOOLCHAIN=local` in CI, updated `goneat` to v0.6.12, digest-pinned `goneat-tools-runner-glibc:v0.5.20`, and pinned `go-licenses/v2` v2.0.1 and `golangci-lint/v2` v2.14.0.
+- **Dependencies**: Updated cooled direct and indirect modules and removed the expired `doublestar` cooling waiver. Crucible remains at v0.4.19.
+
+#### For Library Consumers
+
+Consumers must use Go 1.26.12 or newer. No public API migration is required, but structured log output changes when middleware is active:
+
+- Caller fields named `timestamp`, `severity`, `logger`, `message`, or `stacktrace` are dropped instead of emitted as duplicate keys.
+- Repeated field keys keep only the last value, and structured fields are written in sorted key order.
+- With built-in redaction enabled, custom-marshaler string keys ending in `Error` receive fixed text (`log field encoding failed`), and inferred `<key>Verbose`/`<key>Causes` sibling fields for protected sources are removed.
+
+See `docs/releases/v0.3.7.md` and `logging/README.md` for details.
+
+#### Testing
+
+- `make check-all` and `make precommit` on Go 1.26.12
+- `go test -race ./logging -count=1`
+- `govulncheck ./...` (0 reachable findings)
+- `goneat assess --categories dependencies` (passed)
+
+---
+
 ## [0.3.6] - 2026-09-21
 
 ### Configuration, validation, and archive reliability
@@ -72,97 +111,6 @@ No public API migration is required for v0.3.5.
 - `make check-all`
 - `make precommit`
 - Pull-request CI: `Test (container)` and `External Installation Test`
-
----
-
-## [0.3.4] - 2026-02-20
-
-### Typed role catalog API + dependency updates
-
-**Release Type**: Patch Release (Feature + Maintenance)
-
-#### Overview
-
-This release adds the typed role catalog API to the crucible shim — exposing `LoadRole`, `ListRoleSlugs`, and `LoadRoleCatalog` with full Go types — and brings all direct dependencies to their latest versions. Crucible is updated to v0.4.12, which adds 3 new roles and the `domains` field across the catalog.
-
-#### Highlights
-
-- **crucible**: Typed role catalog shim re-exports from Crucible v0.4.12.
-  - `LoadRole(slug)` — load and parse a single role by slug.
-  - `ListRoleSlugs()` — sorted list of all available role slugs.
-  - `LoadRoleCatalog()` — full catalog as `map[string]*RolePrompt`.
-  - 7 type aliases: `RolePrompt`, `RoleMindset`, `RoleEscalation`, `RoleExample`, `RoleRequiredReading`, `RoleRequiredReadingFile`, `AgenticConfig`.
-  - Raw YAML access via `ConfigRegistry.Agentic().Role(slug)`.
-  - 12 tests exercising the shim path with invariant-based assertions.
-- **Crucible v0.4.12**: 3 new roles (`cxotech`, `deliverylead`, `infraeng`), `domains` field on all roles.
-- **Dependency updates**: All direct dependencies updated to latest (0 vulnerabilities).
-  - zap v1.27.1, go-runewidth v0.0.20, x/mod v0.33.0, x/text v0.34.0, doublestar v4.10.0, xxh3 v1.1.0, testify v1.11.1.
-- **Documentation**: Expanded crucible/README.md role catalog section with field reference table, per-task snippets, and fixed stale version numbers.
-- **AGENTS.md**: Added explicit commit trailer template to prevent omitted `Role:` and `Committer-of-Record:` lines.
-
-#### For Library Consumers
-
-Access the role catalog through the gofulmen crucible shim:
-
-```go
-import "github.com/fulmenhq/gofulmen/crucible"
-
-// Load a single role
-role, err := crucible.LoadRole("devlead")
-fmt.Printf("Role: %s — %s\n", role.Name, role.Description)
-
-// List all available roles
-slugs, _ := crucible.ListRoleSlugs()
-
-// Load full catalog
-catalog, _ := crucible.LoadRoleCatalog()
-
-// Access orchestration fields
-if role.Mindset != nil {
-    fmt.Println("Focus:", role.Mindset.Focus)
-}
-for _, e := range role.EscalatesTo {
-    fmt.Printf("Escalate to %s when: %s\n", e.Target, e.When)
-}
-```
-
-#### Testing
-
-- `make check-all`
-- `make test` (all 27 packages pass)
-- `goneat dependencies --vuln` (0 findings)
-
----
-
-## [0.3.3] - 2026-02-04
-
-### Control-plane hardening + diagnostics primitives
-
-**Release Type**: Patch Release (Security Hardening)
-
-#### Overview
-
-This release hardens the `signals` HTTP admin endpoint and Prometheus exporter auth for control-plane usage, and adds small diagnostics primitives (env var alias/conflict reporting, sensitive-key masking) to reduce duplication across Fulmen templates.
-
-#### Highlights
-
-- **signals**: add `HTTPConfig.AllowedSignals` allowlist (optional; nil/empty preserves existing behavior).
-- **signals**: add `HTTPConfig.AllowClientGracePeriod` (default `false`) to ignore client-provided `grace_period_seconds` unless explicitly enabled.
-- **signals + telemetry/exporters**: bearer token parsing + constant-time compare.
-- **config**: add env var alias specs + conflict diagnostics (`LoadEnvOverridesWithReport`); sensitive values are masked by default.
-- **logging**: add `IsSensitiveKey(name string) bool` helper for envinfo/doctor-style masking.
-- **foundry + crucible**: version reporting now reflects the actual installed gofulmen module version in downstream binaries.
-- **Crucible v0.4.10**: synced SSOT assets and updated dependency.
-
-#### Behavior change note
-
-- `signals.HTTPHandler` no longer honors client `grace_period_seconds` by default. If you relied on that behavior, set `AllowClientGracePeriod: true`.
-
-#### Testing
-
-- `make fmt`
-- `make test`
-- `make lint`
 
 ---
 
