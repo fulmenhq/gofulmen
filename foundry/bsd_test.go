@@ -138,21 +138,24 @@ func TestBSDNameToCodeMapping(t *testing.T) {
 	}
 
 	for name, expectedCode := range expectedCodes {
-		if code, ok := bsdNameToCode[name]; !ok {
-			t.Errorf("BSD code %s missing from bsdNameToCode", name)
-		} else if code != expectedCode {
-			t.Errorf("BSD code %s: got %d, want %d", name, code, expectedCode)
+		info := GetBSDCodeInfo(expectedCode)
+		if info == nil {
+			t.Errorf("BSD code %s (%d) missing from sysprims catalog", name, expectedCode)
+		} else if info.Name != name {
+			t.Errorf("BSD code %d: got %q, want %q", expectedCode, info.Name, name)
 		}
 	}
 }
 
-// TestBSDDescriptions verifies all BSD codes have descriptions.
+// TestBSDDescriptions verifies all BSD codes in sysprims/catalog have descriptions.
 func TestBSDDescriptions(t *testing.T) {
-	for name := range bsdNameToCode {
-		if desc, ok := bsdDescriptions[name]; !ok {
-			t.Errorf("BSD code %s missing description", name)
-		} else if desc == "" {
-			t.Errorf("BSD code %s has empty description", name)
+	profile := BsdSysexitsProfile()
+	if len(profile.Codes) == 0 {
+		t.Fatal("BsdSysexitsProfile returned no codes")
+	}
+	for _, entry := range profile.Codes {
+		if entry.Description == "" {
+			t.Errorf("BSD code %s (%d) has empty description", entry.Name, entry.Code)
 		}
 	}
 }

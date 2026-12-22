@@ -63,6 +63,10 @@ cooling:
       reason: "Internal FulmenHQ packages are pre-vetted"
       approved_by: "@3leapsdave"
       approved_date: "2026-01-03"
+    - pattern: "github.com/3leaps/*"
+      reason: "Internal 3leaps foundation packages are pre-vetted"
+      approved_by: "@3leapsdave"
+      approved_date: "2026-10-22"
 # ============================================================================
 # POLICY ENGINE
 # ============================================================================

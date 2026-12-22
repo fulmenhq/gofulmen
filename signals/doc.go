@@ -1,86 +1,24 @@
-// Package signals provides signal handling utilities for graceful shutdown,
-// config reload, and cross-platform signal management.
+// Package signals provides runtime signal management delegated to
+// github.com/3leaps/sysprims/signal, Fulmen ecosystem default-policy helpers,
+// and the Fulmen POST /admin/signal HTTP adapter.
 //
-// This package implements the Fulmen signal handling architecture as defined
-// in the Crucible catalog (v1.0.0), providing:
+// Runtime signal management (Manager, ManagerPolicy, DoubleTap, GraceMs,
+// Diagnostic, Readiness, Registration, ProcessExitAdapter, Reduce, and
+// lifecycle/policy errors) is re-exported directly from
+// github.com/3leaps/sysprims/signal. There is no bespoke os/signal runtime in
+// gofulmen.
 //
-//   - Graceful shutdown with cleanup chains
-//   - Ctrl+C double-tap semantics (2-second window for force quit)
-//   - Config reload via restart with validation hooks
-//   - Windows fallback behavior with logging and telemetry
-//   - HTTP admin endpoint helpers for Windows signal simulation
+// Policy choices when migrating from gofulmen v0.3.x:
 //
-// # Basic Usage
-//
-// Register a shutdown handler:
-//
-//	signals.OnShutdown(func(ctx context.Context) error {
-//	    log.Println("Shutting down...")
-//	    return server.Shutdown(ctx)
-//	})
-//
-// Enable Ctrl+C double-tap:
-//
-//	signals.EnableDoubleTap(signals.DoubleTapConfig{
-//	    Window:  2 * time.Second,
-//	    Message: "Press Ctrl+C again to force quit",
-//	})
-//
-// Register a config reload handler:
-//
-//	signals.OnReload(func(ctx context.Context) error {
-//	    return config.Reload(ctx)
-//	})
-//
-// Start listening for signals:
-//
-//	if err := signals.Listen(context.Background()); err != nil {
-//	    log.Fatal(err)
-//	}
-//
-// # Unix vs Windows
-//
-// On Unix systems, the package registers OS signal handlers for SIGTERM, SIGINT,
-// SIGHUP, etc. On Windows, some signals are unsupported:
-//
-//   - SIGTERM/SIGINT: Supported via CTRL_CLOSE_EVENT and CTRL_C_EVENT
-//   - SIGHUP: Not supported - use HTTP admin endpoint fallback
-//   - SIGPIPE: Not supported - use exception handling
-//
-// The package automatically logs INFO messages and emits telemetry events when
-// unsupported signals are registered on Windows.
-//
-// # Cleanup Chains
-//
-// Cleanup functions are executed in reverse registration order (LIFO) with
-// configurable timeouts:
-//
-//	signals.OnShutdown(func(ctx context.Context) error {
-//	    // First registered, last executed
-//	    return closeDatabase(ctx)
-//	})
-//
-//	signals.OnShutdown(func(ctx context.Context) error {
-//	    // Last registered, first executed
-//	    return stopWorkers(ctx)
-//	})
-//
-// # Config Reload
-//
-// Config reload enforces validation before restart:
-//
-//	signals.OnReload(func(ctx context.Context) error {
-//	    // Validate new config against schema
-//	    if err := validateConfig(newConfig); err != nil {
-//	        return fmt.Errorf("validation failed: %w", err)
-//	    }
-//	    // Proceed with restart
-//	    return restartProcess(ctx)
-//	})
-//
-// On validation failure, the process continues with the old config.
-//
-// # Thread Safety
-//
-// All public APIs are thread-safe and can be called concurrently.
+//   - gofulmen v0.3.x had no grace deadline and double-tap was opt-in via
+//     EnableDoubleTap. The closest match in v0.4.0 is
+//     NewManager(DefaultManagerPolicy()) with no exit adapter (or a custom
+//     policy adding "hup" on Unix if config reload is used).
+//   - FulmenDefaultManager() adopts the Fulmen ecosystem standard: it adds
+//     catalog double-tap (2s, exit 130), 5s INT / 30s TERM shutdown grace
+//     deadlines, "hup" subscription on Unix, and ProcessExitAdapter. Shutdown
+//     hooks taking longer than 5s (INT) or 30s (TERM) will be cut off by
+//     os.Exit.
+//   - Config reload is registered with mgr.Handle("hup", func(string) { ... })
+//     on Unix platforms and keeps the manager running after reload.
 package signals

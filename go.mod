@@ -3,6 +3,7 @@ module github.com/fulmenhq/gofulmen
 go 1.26.12
 
 require (
+	github.com/3leaps/sysprims v0.7.0
 	github.com/bmatcuk/doublestar/v4 v4.10.7
 	github.com/fulmenhq/crucible v0.4.19
 	github.com/google/uuid v1.6.0

@@ -584,52 +584,40 @@ fmt.Println(result.Text) // "café" (composed form)
 ```go
 import "github.com/fulmenhq/gofulmen/signals"
 
-// Register graceful shutdown handlers (execute in LIFO order)
-signals.OnShutdown(func(ctx context.Context) error {
-    log.Println("Closing database...")
-    return db.Close()
-})
-
-signals.OnShutdown(func(ctx context.Context) error {
-    log.Println("Stopping workers...")
-    return workers.Stop(ctx)
-})
-
-// Enable Ctrl+C double-tap (2-second window for force quit)
-signals.EnableDoubleTap(signals.DoubleTapConfig{
-    Window:  2 * time.Second,
-    Message: "Press Ctrl+C again to force quit",
-})
-
-// Register config reload handler (SIGHUP)
-signals.OnReload(func(ctx context.Context) error {
-    // Validate new config
-    if err := config.Validate(); err != nil {
-        return err // Abort reload on validation failure
-    }
-    // Reload and restart
-    return config.ReloadAndRestart(ctx)
-})
-
-// Start listening for signals
-ctx := context.Background()
-if err := signals.Listen(ctx); err != nil {
+// Fulmen standard manager: int+term (+hup on Unix), catalog double-tap, 5s INT / 30s TERM grace
+mgr, err := signals.FulmenDefaultManager()
+if err != nil {
     log.Fatal(err)
 }
 
-// HTTP admin endpoint for Windows (SIGHUP fallback)
-config := signals.HTTPConfig{
-    TokenAuth: os.Getenv("SIGNAL_ADMIN_TOKEN"),
-    RateLimit: 6,  // requests per minute
-    RateBurst: 3,
-}
-handler := signals.NewHTTPHandler(config)
-http.Handle("/admin/signal", handler)
+// Register Unix config reload handler (manager keeps running after reload)
+_, _ = mgr.Handle("hup", func(_ string) {
+    if err := config.Reload(); err != nil {
+        log.Printf("reload failed: %v", err)
+    }
+})
 
-// Example: Trigger reload on Windows via HTTP
-// curl -X POST http://localhost:8080/admin/signal \
-//   -H "Authorization: Bearer <token>" \
-//   -d '{"signal": "SIGHUP", "reason": "config reload"}'
+// Register graceful shutdown hooks (LIFO order; all hooks run)
+mgr.OnShutdown(func() {
+    _ = db.Close()
+})
+
+// HTTP admin endpoint (register before Start/Wait; wrap with auth, TLS, and rate limiting)
+ep := signals.NewAdminSignalEndpoint(
+    func(ctx context.Context, signalID string) error {
+        return dispatchControlSignal(ctx, signalID)
+    },
+    signals.AdminSignalEndpointConfig{
+        AllowedSignals: []string{"HUP", "TERM"},
+    },
+)
+http.Handle("/admin/signal", authAndRateLimitMiddleware(ep))
+
+if _, err := mgr.Start(); err != nil {
+    log.Fatal(err)
+}
+defer mgr.Stop()
+mgr.Wait()
 ```
 
 ## CLI Tools

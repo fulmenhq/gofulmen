@@ -4,366 +4,233 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
-	"time"
-
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
-func TestNewHTTPHandler(t *testing.T) {
-	config := HTTPConfig{
-		TokenAuth: "test-token",
-		RateLimit: 10,
-		RateBurst: 5,
-	}
+func TestAdminSignalEndpointAcceptsValidSignals(t *testing.T) {
+	var dispatched []string
+	var logged []SignalEndpointLogEvent
 
-	handler := NewHTTPHandler(config)
-	assert.NotNil(t, handler, "Handler should not be nil")
-	assert.Equal(t, "test-token", handler.config.TokenAuth)
-	assert.NotNil(t, handler.rateLimiter, "Rate limiter should be initialized")
-}
+	ep := NewAdminSignalEndpoint(
+		func(_ context.Context, signalID string) error {
+			dispatched = append(dispatched, signalID)
+			return nil
+		},
+		AdminSignalEndpointConfig{
+			Logger: func(ev SignalEndpointLogEvent) {
+				logged = append(logged, ev)
+			},
+		},
+	)
 
-func TestNewHTTPHandler_Defaults(t *testing.T) {
-	handler := NewHTTPHandler(HTTPConfig{})
-
-	assert.Equal(t, 6, handler.config.RateLimit, "Default rate limit should be 6")
-	assert.Equal(t, 3, handler.config.RateBurst, "Default rate burst should be 3")
-	assert.NotNil(t, handler.manager, "Default manager should be set")
-}
-
-func TestHTTPHandler_MethodNotAllowed(t *testing.T) {
-	handler := NewHTTPHandler(HTTPConfig{})
-
-	req := httptest.NewRequest(http.MethodGet, "/admin/signal", nil)
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
-
-	var resp SignalResponse
-	err := json.NewDecoder(w.Body).Decode(&resp)
-	require.NoError(t, err)
-	assert.False(t, resp.Success)
-	assert.Contains(t, resp.Error, "POST")
-}
-
-func TestHTTPHandler_MissingAuth(t *testing.T) {
-	handler := NewHTTPHandler(HTTPConfig{
-		TokenAuth: "secret-token",
-	})
-
-	body := SignalRequest{Signal: "SIGTERM"}
-	bodyBytes, _ := json.Marshal(body)
-
-	req := httptest.NewRequest(http.MethodPost, "/admin/signal", bytes.NewReader(bodyBytes))
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusUnauthorized, w.Code)
-}
-
-func TestHTTPHandler_ValidAuth(t *testing.T) {
-	m := NewManager()
-	var signalReceived bool
-
-	m.OnShutdown(func(ctx context.Context) error {
-		signalReceived = true
-		return nil
-	})
-
-	handler := NewHTTPHandler(HTTPConfig{
-		TokenAuth: "secret-token",
-		Manager:   m,
-	})
-
-	body := SignalRequest{Signal: "SIGTERM"}
-	bodyBytes, _ := json.Marshal(body)
-
-	req := httptest.NewRequest(http.MethodPost, "/admin/signal", bytes.NewReader(bodyBytes))
-	req.Header.Set("Authorization", "Bearer secret-token")
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
-
-	var resp SignalResponse
-	err := json.NewDecoder(w.Body).Decode(&resp)
-	require.NoError(t, err)
-	assert.True(t, resp.Success)
-	assert.Equal(t, "SIGTERM", resp.Signal)
-	assert.True(t, signalReceived, "Signal handler should have been called")
-}
-
-func TestHTTPHandler_InvalidJSON(t *testing.T) {
-	handler := NewHTTPHandler(HTTPConfig{})
-
-	req := httptest.NewRequest(http.MethodPost, "/admin/signal", bytes.NewReader([]byte("invalid json")))
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusBadRequest, w.Code)
-
-	var resp SignalResponse
-	err := json.NewDecoder(w.Body).Decode(&resp)
-	require.NoError(t, err)
-	assert.False(t, resp.Success)
-	assert.Contains(t, resp.Error, "invalid request body")
-}
-
-func TestHTTPHandler_MissingSignal(t *testing.T) {
-	handler := NewHTTPHandler(HTTPConfig{})
-
-	body := SignalRequest{} // Missing signal
-	bodyBytes, _ := json.Marshal(body)
-
-	req := httptest.NewRequest(http.MethodPost, "/admin/signal", bytes.NewReader(bodyBytes))
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusBadRequest, w.Code)
-
-	var resp SignalResponse
-	err := json.NewDecoder(w.Body).Decode(&resp)
-	require.NoError(t, err)
-	assert.False(t, resp.Success)
-	assert.Contains(t, resp.Error, "signal field is required")
-}
-
-func TestHTTPHandler_UnknownSignal(t *testing.T) {
-	handler := NewHTTPHandler(HTTPConfig{})
-
-	body := SignalRequest{Signal: "SIGINVALID"}
-	bodyBytes, _ := json.Marshal(body)
-
-	req := httptest.NewRequest(http.MethodPost, "/admin/signal", bytes.NewReader(bodyBytes))
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusBadRequest, w.Code)
-
-	var resp SignalResponse
-	err := json.NewDecoder(w.Body).Decode(&resp)
-	require.NoError(t, err)
-	assert.False(t, resp.Success)
-	assert.Contains(t, resp.Error, "invalid signal")
-}
-
-func TestHTTPHandler_RateLimit(t *testing.T) {
-	handler := NewHTTPHandler(HTTPConfig{
-		RateLimit: 1, // 1 per minute
-		RateBurst: 1, // Burst of 1
-	})
-
-	body := SignalRequest{Signal: "SIGTERM"}
-	bodyBytes, _ := json.Marshal(body)
-
-	// First request should succeed
-	req1 := httptest.NewRequest(http.MethodPost, "/admin/signal", bytes.NewReader(bodyBytes))
-	w1 := httptest.NewRecorder()
-	handler.ServeHTTP(w1, req1)
-	assert.Equal(t, http.StatusOK, w1.Code)
-
-	// Second immediate request should be rate limited
-	req2 := httptest.NewRequest(http.MethodPost, "/admin/signal", bytes.NewReader(bodyBytes))
-	w2 := httptest.NewRecorder()
-	handler.ServeHTTP(w2, req2)
-	assert.Equal(t, http.StatusTooManyRequests, w2.Code)
-}
-
-func TestHTTPHandler_GracePeriod(t *testing.T) {
-	m := NewManager()
-	var ctxReceived context.Context
-
-	m.OnShutdown(func(ctx context.Context) error {
-		ctxReceived = ctx
-		return nil
-	})
-
-	handler := NewHTTPHandler(HTTPConfig{
-		Manager: m,
-	})
-
-	gracePeriod := 5
-	body := SignalRequest{
-		Signal:             "SIGTERM",
-		GracePeriodSeconds: &gracePeriod,
-	}
-	bodyBytes, _ := json.Marshal(body)
-
-	req := httptest.NewRequest(http.MethodPost, "/admin/signal", bytes.NewReader(bodyBytes))
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.NotNil(t, ctxReceived, "Context should have been passed to handler")
-
-	// Default: do not trust client-provided grace period.
-	_, ok := ctxReceived.Deadline()
-	assert.False(t, ok, "Context should not have a deadline by default")
-}
-
-func TestHTTPHandler_GracePeriod_AllowedByConfig(t *testing.T) {
-	m := NewManager()
-	var ctxReceived context.Context
-
-	m.OnShutdown(func(ctx context.Context) error {
-		ctxReceived = ctx
-		return nil
-	})
-
-	handler := NewHTTPHandler(HTTPConfig{
-		Manager:                m,
-		AllowClientGracePeriod: true,
-	})
-
-	gracePeriod := 2
-	body := SignalRequest{Signal: "SIGTERM", GracePeriodSeconds: &gracePeriod}
-	bodyBytes, _ := json.Marshal(body)
-
-	req := httptest.NewRequest(http.MethodPost, "/admin/signal", bytes.NewReader(bodyBytes))
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.NotNil(t, ctxReceived)
-
-	deadline, ok := ctxReceived.Deadline()
-	assert.True(t, ok, "Context should have a deadline when enabled")
-	assert.True(t, time.Until(deadline) > 0)
-	assert.True(t, time.Until(deadline) <= 2*time.Second)
-}
-
-func TestParseSignal(t *testing.T) {
-	handler := NewHTTPHandler(HTTPConfig{})
-
-	tests := []struct {
-		name        string
-		signalName  string
-		shouldError bool
+	cases := []struct {
+		input      string
+		wantShort  string
+		wantCanon  string
+		wantCorrID string
+		corrID     string
 	}{
-		{"SIGTERM", "SIGTERM", false},
-		{"SIGINT", "SIGINT", false},
-		{"SIGHUP", "SIGHUP", false},
-		{"SIGQUIT", "SIGQUIT", false},
-		{"SIGUSR1", "SIGUSR1", false},
-		{"SIGUSR2", "SIGUSR2", false},
-		{"Invalid", "SIGINVALID", true},
+		{input: "HUP", wantShort: "HUP", wantCanon: "hup", corrID: "  req-123  ", wantCorrID: "req-123"},
+		{input: "sigterm", wantShort: "TERM", wantCanon: "term"},
+		{input: "  SIGINT ", wantShort: "INT", wantCanon: "int"},
+		{input: "quit", wantShort: "QUIT", wantCanon: "quit"},
+		{input: "SIGUSR1", wantShort: "USR1", wantCanon: "usr1"},
+		{input: "usr2", wantShort: "USR2", wantCanon: "usr2"},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, sig, err := handler.parseSignal(tt.signalName)
-
-			if tt.shouldError {
-				assert.Error(t, err, "Should return error for invalid signal")
-				assert.Nil(t, sig, "Signal should be nil for invalid name")
-			} else {
-				assert.NoError(t, err, "Should not return error for valid signal")
-				assert.NotNil(t, sig, "Signal should not be nil")
-			}
+	for _, tc := range cases {
+		body, _ := json.Marshal(SignalEndpointRequest{
+			Signal:        tc.input,
+			Reason:        "operator test",
+			CorrelationID: tc.corrID,
 		})
+		req := httptest.NewRequest(http.MethodPost, "/admin/signal", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		ep.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("input %q: status=%d, want %d; body=%s", tc.input, rec.Code, http.StatusAccepted, rec.Body.String())
+		}
+		var resp SignalEndpointAccepted
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if resp.Status != "accepted" || resp.Signal != tc.wantShort || resp.CorrelationID != tc.wantCorrID {
+			t.Fatalf("unexpected response %+v", resp)
+		}
+	}
+
+	if len(dispatched) != len(cases) {
+		t.Fatalf("dispatched=%d, want %d", len(dispatched), len(cases))
+	}
+	for i, tc := range cases {
+		if dispatched[i] != tc.wantCanon {
+			t.Fatalf("dispatched[%d]=%q, want %q", i, dispatched[i], tc.wantCanon)
+		}
+	}
+	if len(logged) != len(cases) {
+		t.Fatalf("logged=%d, want %d", len(logged), len(cases))
+	}
+	if logged[0].Status != "accepted" || logged[0].CorrelationID != "req-123" {
+		t.Fatalf("unexpected first audit log %+v", logged[0])
 	}
 }
 
-func TestHTTPHandler_AllowedSignals(t *testing.T) {
-	m := NewManager()
-	handler := NewHTTPHandler(HTTPConfig{
-		Manager:        m,
-		AllowedSignals: []string{"SIGHUP"},
-	})
+func TestAdminSignalEndpointRejectsInvalidAndDisallowed(t *testing.T) {
+	ep := NewAdminSignalEndpoint(
+		func(_ context.Context, _ string) error {
+			t.Fatal("dispatcher must not be called for invalid requests")
+			return nil
+		},
+		AdminSignalEndpointConfig{
+			AllowedSignals: []string{"SIGHUP", "TERM"},
+		},
+	)
 
-	body := SignalRequest{Signal: "SIGTERM"}
-	bodyBytes, _ := json.Marshal(body)
+	// Method not allowed
+	rec := httptest.NewRecorder()
+	ep.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/signal", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET status=%d, want 405", rec.Code)
+	}
 
-	req := httptest.NewRequest(http.MethodPost, "/admin/signal", bytes.NewReader(bodyBytes))
-	w := httptest.NewRecorder()
+	// Uncatchable signal (SIGKILL)
+	status, payload := ep.HandleRequest(context.Background(), SignalEndpointRequest{Signal: "SIGKILL"}, SignalEndpointMetadata{})
+	if status != http.StatusBadRequest {
+		t.Fatalf("SIGKILL status=%d, want 400", status)
+	}
+	errResp := payload.(SignalEndpointErrorResponse)
+	if errResp.Error != "invalid_signal" {
+		t.Fatalf("SIGKILL error=%q, want invalid_signal", errResp.Error)
+	}
 
-	handler.ServeHTTP(w, req)
-	assert.Equal(t, http.StatusBadRequest, w.Code)
+	// Disallowed by AllowedSignals policy (INT not in {HUP, TERM})
+	status, payload = ep.HandleRequest(context.Background(), SignalEndpointRequest{Signal: "INT"}, SignalEndpointMetadata{})
+	if status != http.StatusBadRequest {
+		t.Fatalf("disallowed INT status=%d, want 400", status)
+	}
+	if payload.(SignalEndpointErrorResponse).Error != "invalid_signal" {
+		t.Fatalf("disallowed INT error=%q, want invalid_signal", payload.(SignalEndpointErrorResponse).Error)
+	}
+
+	// Invalid correlation ID (newline / overlength)
+	status, payload = ep.HandleRequest(context.Background(), SignalEndpointRequest{
+		Signal:        "HUP",
+		CorrelationID: "bad\nid",
+	}, SignalEndpointMetadata{})
+	if status != http.StatusBadRequest || payload.(SignalEndpointErrorResponse).Error != "invalid_correlation_id" {
+		t.Fatalf("bad correlation id: status=%d payload=%+v", status, payload)
+	}
+
+	status, payload = ep.HandleRequest(context.Background(), SignalEndpointRequest{
+		Signal:        "HUP",
+		CorrelationID: strings.Repeat("a", MaxCorrelationIDLength+1),
+	}, SignalEndpointMetadata{})
+	if status != http.StatusBadRequest || payload.(SignalEndpointErrorResponse).Error != "invalid_correlation_id" {
+		t.Fatalf("overlong correlation id: status=%d payload=%+v", status, payload)
+	}
 }
 
-func TestHTTPHandler_AllowedSignals_Success_Normalization(t *testing.T) {
-	m := NewManager()
-	var shutdownCalled bool
+func TestAdminSignalEndpointDispatchFailureAndNilDispatcher(t *testing.T) {
+	var logged []SignalEndpointLogEvent
+	ep := NewAdminSignalEndpoint(
+		func(_ context.Context, _ string) error {
+			return errors.New("internal-secret-db-err")
+		},
+		AdminSignalEndpointConfig{
+			Logger: func(ev SignalEndpointLogEvent) { logged = append(logged, ev) },
+		},
+	)
+	status, payload := ep.HandleRequest(context.Background(), SignalEndpointRequest{
+		Signal: "TERM",
+		Reason: "ops\r\nforged-line",
+	}, SignalEndpointMetadata{})
+	errResp := payload.(SignalEndpointErrorResponse)
+	if status != http.StatusInternalServerError || errResp.Error != "dispatch_failed" {
+		t.Fatalf("dispatch failure: status=%d payload=%+v", status, payload)
+	}
+	if strings.Contains(errResp.Message, "internal-secret-db-err") {
+		t.Fatalf("HTTP error leaked internal dispatcher error: %q", errResp.Message)
+	}
+	if len(logged) != 1 || strings.ContainsAny(logged[0].Reason, "\r\n") {
+		t.Fatalf("expected sanitized audit log, got %+v", logged)
+	}
 
-	m.OnShutdown(func(ctx context.Context) error {
-		shutdownCalled = true
-		return nil
-	})
-
-	handler := NewHTTPHandler(HTTPConfig{
-		Manager:        m,
-		AllowedSignals: []string{"SIGTERM"},
-	})
-
-	body := SignalRequest{Signal: "term"}
-	bodyBytes, _ := json.Marshal(body)
-
-	req := httptest.NewRequest(http.MethodPost, "/admin/signal", bytes.NewReader(bodyBytes))
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.True(t, shutdownCalled)
-
-	var resp SignalResponse
-	err := json.NewDecoder(w.Body).Decode(&resp)
-	require.NoError(t, err)
-	assert.Equal(t, "SIGTERM", resp.Signal)
+	nilEP := NewAdminSignalEndpoint(nil)
+	status, payload = nilEP.HandleRequest(context.Background(), SignalEndpointRequest{Signal: "TERM"}, SignalEndpointMetadata{})
+	if status != http.StatusInternalServerError || payload.(SignalEndpointErrorResponse).Error != "dispatch_failed" {
+		t.Fatalf("nil dispatcher: status=%d payload=%+v", status, payload)
+	}
 }
 
-func TestHTTPHandler_AllowedSignals_Success_Normalization_HUP(t *testing.T) {
-	m := NewManager()
-	var reloadCalled bool
+func TestAdminSignalEndpointBoundaryHardeningAndAuditLogging(t *testing.T) {
+	var logged []SignalEndpointLogEvent
+	ep := NewAdminSignalEndpoint(
+		func(_ context.Context, _ string) error {
+			t.Fatal("dispatcher must not be called on rejected requests")
+			return nil
+		},
+		AdminSignalEndpointConfig{
+			Logger: func(ev SignalEndpointLogEvent) { logged = append(logged, ev) },
+		},
+	)
 
-	m.OnReload(func(ctx context.Context) error {
-		reloadCalled = true
-		return nil
-	})
+	// Leading/trailing control characters in correlation_id must be rejected.
+	for _, bad := range []string{"\nreq-1", "req-1\r", "\treq-1", "\r\n"} {
+		status, payload := ep.HandleRequest(context.Background(), SignalEndpointRequest{
+			Signal:        "HUP",
+			CorrelationID: bad,
+		}, SignalEndpointMetadata{})
+		if status != http.StatusBadRequest || payload.(SignalEndpointErrorResponse).Error != "invalid_correlation_id" {
+			t.Fatalf("boundary control %q: status=%d payload=%+v", bad, status, payload)
+		}
+	}
 
-	handler := NewHTTPHandler(HTTPConfig{
-		Manager:        m,
-		AllowedSignals: []string{"hup"},
-	})
+	// Non-POST emits audit log.
+	logged = nil
+	rec := httptest.NewRecorder()
+	ep.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/signal", nil))
+	if rec.Code != http.StatusMethodNotAllowed || len(logged) != 1 || logged[0].Error != "method_not_allowed" {
+		t.Fatalf("GET audit: code=%d logged=%+v", rec.Code, logged)
+	}
 
-	body := SignalRequest{Signal: "sighup"}
-	bodyBytes, _ := json.Marshal(body)
+	// Malformed JSON emits audit log and does not leak decoder details.
+	logged = nil
+	rec = httptest.NewRecorder()
+	ep.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/signal", strings.NewReader("{bad json")))
+	if rec.Code != http.StatusBadRequest || len(logged) != 1 || logged[0].Error != "invalid_request" {
+		t.Fatalf("bad JSON audit: code=%d logged=%+v", rec.Code, logged)
+	}
 
-	req := httptest.NewRequest(http.MethodPost, "/admin/signal", bytes.NewReader(bodyBytes))
-	w := httptest.NewRecorder()
+	// Oversize body (> MaxAdminRequestBodyBytes) returns 413 and emits audit log.
+	logged = nil
+	huge := `{"signal":"HUP","reason":"` + strings.Repeat("x", int(MaxAdminRequestBodyBytes)+128) + `"}`
+	rec = httptest.NewRecorder()
+	ep.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/signal", strings.NewReader(huge)))
+	if rec.Code != http.StatusRequestEntityTooLarge || len(logged) != 1 || logged[0].Error != "request_too_large" {
+		t.Fatalf("oversize audit: code=%d logged=%+v", rec.Code, logged)
+	}
 
-	handler.ServeHTTP(w, req)
-	assert.Equal(t, http.StatusOK, w.Code)
-	assert.True(t, reloadCalled)
+	// Oversize body whose first JSON object fits inside MaxAdminRequestBodyBytes must still return 413.
+	logged = nil
+	paddedOversize := `{"signal":"HUP"}` + strings.Repeat(" ", int(MaxAdminRequestBodyBytes)+64)
+	rec = httptest.NewRecorder()
+	ep.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/signal", strings.NewReader(paddedOversize)))
+	if rec.Code != http.StatusRequestEntityTooLarge || len(logged) != 1 || logged[0].Error != "request_too_large" {
+		t.Fatalf("padded oversize audit: code=%d logged=%+v", rec.Code, logged)
+	}
 
-	var resp SignalResponse
-	err := json.NewDecoder(w.Body).Decode(&resp)
-	require.NoError(t, err)
-	assert.Equal(t, "SIGHUP", resp.Signal)
-}
-
-func TestHTTPHandler_AllowedSignals_AllInvalidEntriesRejectAll(t *testing.T) {
-	handler := NewHTTPHandler(HTTPConfig{
-		AllowedSignals: []string{"", "   "},
-	})
-
-	body := SignalRequest{Signal: "SIGTERM"}
-	bodyBytes, _ := json.Marshal(body)
-
-	req := httptest.NewRequest(http.MethodPost, "/admin/signal", bytes.NewReader(bodyBytes))
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-	assert.Equal(t, http.StatusBadRequest, w.Code)
+	// Trailing JSON values or garbage after the first object must be rejected with 400 and audited.
+	for _, trailing := range []string{`{"signal":"HUP"}{"extra":1}`, `{"signal":"HUP"} trailing`} {
+		logged = nil
+		rec = httptest.NewRecorder()
+		ep.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/admin/signal", strings.NewReader(trailing)))
+		if rec.Code != http.StatusBadRequest || len(logged) != 1 || logged[0].Error != "invalid_request" {
+			t.Fatalf("trailing %q: code=%d logged=%+v", trailing, rec.Code, logged)
+		}
+	}
 }
