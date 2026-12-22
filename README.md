@@ -724,7 +724,7 @@ import "github.com/fulmenhq/gofulmen/crucible"
 
 // Access version info
 fmt.Println(crucible.GetVersionString())
-// Output: gofulmen/0.3.7 crucible/0.4.19
+// Output: gofulmen/0.4.0 crucible/0.4.19
 ```
 
 ## Supply Chain & Security

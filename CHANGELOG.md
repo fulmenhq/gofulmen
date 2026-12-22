@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
+### Breaking Changes
+
+- **signals**: Delegated runtime signal handling and policy reduction to `github.com/3leaps/sysprims/signal` (v0.7.0); removed the bespoke `os/signal` listener runtime, `fallback.go`, `testing.SignalInjector`, and package-level signal helpers.
+- **signals (security)**: Replaced `HTTPHandler` / `HTTPConfig` with `AdminSignalEndpoint` (callback-dispatched, HTTP `202 Accepted`, 8 KiB body cap, trailing-JSON rejection, structured audit logging). Built-in `TokenAuth`, `MTLSVerify`, and rate limiting are removed; callers must wrap `AdminSignalEndpoint` with auth, TLS/mTLS, and rate-limiting middleware before exposing it.
+- **foundry**: Backed `foundry/signals` and `foundry` exit-code/BSD catalog lookups with `github.com/3leaps/sysprims/catalog` static tables (zero runtime YAML parsing). Removed `ExitCodeInfo.Context`/`RetryHint` and `foundry/signals` YAML wrapper types (`SignalCatalog`, `SignalDefinition`, `WindowsFallback`, `Catalog.GetDescription`).
+
+### Added
+
+- **signals**: Added `FulmenDefaultPolicy()`, `FulmenDefaultManager()`, `FulmenDefaultIntGraceMs` (5000), and `FulmenDefaultTermGraceMs` (30000) matching the Fulmen signal standard (adds 5s INT / 30s TERM grace force-exit and catalog double-tap; `NewManager(DefaultManagerPolicy())` with no exit adapter is the closest match to v0.3.x behavior).
+- **tests**: Added 36-vector `sysprims` reducer conformance replay tests, embedded Crucible parity tests for signals/exit codes/simplified modes, and compiled migration examples (`signals/example_migration_test.go`).
+
 ## [0.3.7] - 2026-12-22
 
 ### Security
